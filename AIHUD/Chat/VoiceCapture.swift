@@ -105,16 +105,59 @@ final class VoiceCapture {
     var onTranscript: (String, Bool) -> Void = { _, _ in }
     var onFailure: (String) -> Void = { _ in }
 
-    private var analyzer: SpeechAnalyzer?
-    private var retainedInput: AnyObject?
-    private var sessionRunner: SessionRunner?
-    private var reservedLocale: Locale?
-    private var engine: AVAudioEngine?
-    private var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
-    private var runTask: Task<Void, Never>?
-    private var reportedFailure = false
+    private enum InputSource {
+        case file
+        case engine(AVAudioEngine, AsyncStream<AnalyzerInput>.Continuation)
+        case captureSession(AnyObject, SessionRunner)
 
-    var isRunning: Bool { runTask != nil }
+        func teardown() {
+            switch self {
+            case .file:
+                break
+            case .engine(let engine, let continuation):
+                engine.inputNode.removeTap(onBus: 0)
+                engine.stop()
+                continuation.finish()
+            case .captureSession(_, let runner):
+                runner.stop()
+            }
+        }
+    }
+
+    private struct ActiveCapture {
+        var generation: Int
+        var task: Task<Void, Never>
+        var analyzer: SpeechAnalyzer
+        var reservedLocale: Locale?
+        var source: InputSource
+    }
+
+    private enum CaptureState {
+        case idle
+        case starting(generation: Int, task: Task<Void, Never>, reservedLocale: Locale?)
+        case running(ActiveCapture)
+        case failed
+
+        var isRunning: Bool {
+            switch self {
+            case .starting, .running: true
+            case .idle, .failed: false
+            }
+        }
+
+        var generation: Int? {
+            switch self {
+            case .idle, .failed: nil
+            case .starting(let generation, _, _): generation
+            case .running(let active): active.generation
+            }
+        }
+    }
+
+    private var state: CaptureState = .idle
+    private var nextGeneration = 0
+
+    var isRunning: Bool { state.isRunning }
 
     static func makeTranscriber(locale: Locale) -> SpeechTranscriber {
         SpeechTranscriber(
@@ -182,29 +225,52 @@ final class VoiceCapture {
     }
 
     func start() {
-        guard runTask == nil else { return }
-        reportedFailure = false
-        runTask = Task { [weak self] in
-            await self?.runPipeline()
+        guard !state.isRunning else { return }
+        nextGeneration += 1
+        let generation = nextGeneration
+        let task = Task<Void, Never> { [weak self] in
+            await self?.runPipeline(generation: generation)
         }
+        state = .starting(generation: generation, task: task, reservedLocale: nil)
     }
 
     func transcribe(file url: URL) {
-        guard runTask == nil else { return }
-        reportedFailure = false
-        runTask = Task { [weak self] in
-            await self?.runFile(url)
+        guard !state.isRunning else { return }
+        nextGeneration += 1
+        let generation = nextGeneration
+        let task = Task<Void, Never> { [weak self] in
+            await self?.runFile(url, generation: generation)
         }
+        state = .starting(generation: generation, task: task, reservedLocale: nil)
     }
 
     func stop() {
-        runTask?.cancel()
-        runTask = nil
-        teardownInput()
-        let analyzer = self.analyzer
-        self.analyzer = nil
-        let locale = reservedLocale
-        reservedLocale = nil
+        nextGeneration += 1
+        let prior = state
+        state = .idle
+        teardown(prior)
+    }
+
+    private func isCurrent(_ generation: Int) -> Bool {
+        state.generation == generation
+    }
+
+    private func teardown(_ prior: CaptureState) {
+        switch prior {
+        case .idle, .failed:
+            return
+        case .starting(_, let task, let locale):
+            task.cancel()
+            releaseAsync(analyzer: nil, locale: locale)
+        case .running(let active):
+            active.task.cancel()
+            active.source.teardown()
+            releaseAsync(analyzer: active.analyzer, locale: active.reservedLocale)
+        }
+    }
+
+    private func releaseAsync(analyzer: SpeechAnalyzer?, locale: Locale?) {
+        guard analyzer != nil || locale != nil else { return }
         Task {
             await analyzer?.cancelAndFinishNow()
             if let locale {
@@ -213,62 +279,74 @@ final class VoiceCapture {
         }
     }
 
-    private func teardownInput() {
-        if let engine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-        }
-        engine = nil
-        inputContinuation?.finish()
-        inputContinuation = nil
-        sessionRunner?.stop()
-        sessionRunner = nil
-        retainedInput = nil
-    }
-
-    private func runPipeline() async {
+    private func runPipeline(generation: Int) async {
         if let denied = VoicePermission.deniedSentence() {
-            fail(denied)
+            fail(denied, generation: generation)
             return
         }
         let locale = await SpeechTranscriber.supportedLocale(equivalentTo: .current) ?? .current
+        guard !Task.isCancelled, isCurrent(generation) else { return }
+        var reserved: Locale?
         if (try? await AssetInventory.reserve(locale: locale)) == true {
-            reservedLocale = locale
+            reserved = locale
+        }
+        guard !Task.isCancelled, isCurrent(generation) else {
+            releaseAsync(analyzer: nil, locale: reserved)
+            return
+        }
+        if case .starting(_, let task, _) = state {
+            state = .starting(generation: generation, task: task, reservedLocale: reserved)
         }
         let transcriber = Self.makeTranscriber(locale: locale)
         let modules: [any SpeechModule] = [transcriber]
         let asset = await Self.ensureInstalled(modules)
+        guard !Task.isCancelled, isCurrent(generation) else {
+            releaseAsync(analyzer: nil, locale: reserved)
+            return
+        }
         guard asset == .installed else {
-            fail(asset.statusSentence)
+            fail(asset.statusSentence, generation: generation)
             return
         }
         let analyzer = SpeechAnalyzer(modules: modules)
-        self.analyzer = analyzer
         if let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) {
             try? await analyzer.prepareToAnalyze(in: format)
         }
+        guard !Task.isCancelled, isCurrent(generation) else {
+            releaseAsync(analyzer: analyzer, locale: reserved)
+            return
+        }
 
         let textTask = Self.collectTranscripts(transcriber) { [weak self] text, isFinal in
-            self?.onTranscript(text, isFinal)
+            guard let self, self.isCurrent(generation) else { return }
+            self.onTranscript(text, isFinal)
         } onFailure: { [weak self] in
-            self?.fail(VoiceStatusCopy.captureFailed)
+            self?.fail(VoiceStatusCopy.captureFailed, generation: generation)
         }
 
         do {
-            try await startInput(analyzer: analyzer, modules: modules)
+            try await startInput(analyzer: analyzer, modules: modules, generation: generation, reservedLocale: reserved)
         } catch is CancellationError {
             // Stop requested.
         } catch {
-            fail(VoiceStatusCopy.captureFailed)
+            fail(VoiceStatusCopy.captureFailed, generation: generation)
         }
         textTask.cancel()
         _ = await textTask.result
-        if runTask != nil {
-            runTask = nil
+        if isCurrent(generation) {
+            let prior = state
+            state = .idle
+            teardown(prior)
         }
     }
 
-    private func startInput(analyzer: SpeechAnalyzer, modules: [any SpeechModule]) async throws {
+    private func startInput(
+        analyzer: SpeechAnalyzer,
+        modules: [any SpeechModule],
+        generation: Int,
+        reservedLocale: Locale?
+    ) async throws {
+        guard case .starting(_, let task, _) = state else { throw CancellationError() }
         if #available(macOS 27.0, *) {
             guard let device = AVCaptureDevice.default(for: .audio) else {
                 throw VoiceCaptureError.noDevice
@@ -277,34 +355,60 @@ final class VoiceCapture {
                 from: device,
                 compatibleWith: modules
             )
-            retainedInput = provider
+            guard !Task.isCancelled, isCurrent(generation) else {
+                releaseAsync(analyzer: analyzer, locale: reservedLocale)
+                throw CancellationError()
+            }
             let runner = SessionRunner(provider.captureSession)
-            sessionRunner = runner
+            state = .running(ActiveCapture(
+                generation: generation,
+                task: task,
+                analyzer: analyzer,
+                reservedLocale: reservedLocale,
+                source: .captureSession(provider, runner)
+            ))
             let running = await Task.detached { runner.start() }.value
+            guard !Task.isCancelled, isCurrent(generation) else {
+                runner.stop()
+                throw CancellationError()
+            }
             guard running else {
                 throw VoiceCaptureError.sessionIdle
             }
             _ = try await analyzer.analyzeSequence(provider.analyzerInputs)
             return
         }
-        try await startEngine(analyzer: analyzer)
+        try await startEngine(analyzer: analyzer, task: task, generation: generation, reservedLocale: reservedLocale)
     }
 
-    private func runFile(_ url: URL) async {
+    private func runFile(_ url: URL, generation: Int) async {
         let locale = await SpeechTranscriber.supportedLocale(equivalentTo: .current) ?? .current
+        guard !Task.isCancelled, isCurrent(generation) else { return }
         let transcriber = Self.makeTranscriber(locale: locale)
         let modules: [any SpeechModule] = [transcriber]
         let asset = await Self.ensureInstalled(modules)
+        guard !Task.isCancelled, isCurrent(generation) else { return }
         guard asset == .installed else {
-            fail(asset.statusSentence)
+            fail(asset.statusSentence, generation: generation)
             return
         }
         let analyzer = SpeechAnalyzer(modules: modules)
-        self.analyzer = analyzer
+        guard case .starting(_, let task, let reserved) = state else {
+            releaseAsync(analyzer: analyzer, locale: nil)
+            return
+        }
+        state = .running(ActiveCapture(
+            generation: generation,
+            task: task,
+            analyzer: analyzer,
+            reservedLocale: reserved,
+            source: .file
+        ))
         let textTask = Self.collectTranscripts(transcriber) { [weak self] text, isFinal in
-            self?.onTranscript(text, isFinal)
+            guard let self, self.isCurrent(generation) else { return }
+            self.onTranscript(text, isFinal)
         } onFailure: { [weak self] in
-            self?.fail(VoiceStatusCopy.captureFailed)
+            self?.fail(VoiceStatusCopy.captureFailed, generation: generation)
         }
         do {
             let file = try AVAudioFile(forReading: url)
@@ -313,26 +417,38 @@ final class VoiceCapture {
         } catch is CancellationError {
             // Stop requested.
         } catch {
-            fail(VoiceStatusCopy.captureFailed)
+            fail(VoiceStatusCopy.captureFailed, generation: generation)
         }
         let drained = await Self.waitForResults(textTask, seconds: 5)
         if !drained {
             textTask.cancel()
         }
         _ = await textTask.result
-        if runTask != nil {
-            runTask = nil
+        if isCurrent(generation) {
+            let prior = state
+            state = .idle
+            teardown(prior)
         }
     }
 
-    private func startEngine(analyzer: SpeechAnalyzer) async throws {
+    private func startEngine(
+        analyzer: SpeechAnalyzer,
+        task: Task<Void, Never>,
+        generation: Int,
+        reservedLocale: Locale?
+    ) async throws {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
         input.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.makeTap(continuation))
-        self.engine = engine
-        inputContinuation = continuation
+        state = .running(ActiveCapture(
+            generation: generation,
+            task: task,
+            analyzer: analyzer,
+            reservedLocale: reservedLocale,
+            source: .engine(engine, continuation)
+        ))
         engine.prepare()
         try engine.start()
         _ = try await analyzer.analyzeSequence(stream)
@@ -375,11 +491,13 @@ final class VoiceCapture {
         }
     }
 
-    private func fail(_ message: String) {
-        guard !reportedFailure else { return }
-        reportedFailure = true
+    private func fail(_ message: String, generation: Int) {
+        guard isCurrent(generation) else { return }
+        nextGeneration += 1
+        let prior = state
+        state = .failed
+        teardown(prior)
         onFailure(message.isEmpty ? VoiceStatusCopy.captureFailed : message)
-        stop()
     }
 
     /// Built outside the main actor: the engine calls the tap on its audio thread, and a closure

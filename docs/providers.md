@@ -37,7 +37,7 @@ changes it; Control-click a row to delete it. On-device cannot be edited or dele
 | On-device | none | Apple Intelligence |
 | OpenAI | `https://api.openai.com/v1` | API key |
 | Anthropic | `https://api.anthropic.com/v1` | API key |
-| ChatGPT | `https://chatgpt.com/backend-api/codex` | ChatGPT subscription |
+| ChatGPT | `https://api.openai.com/v1` | ChatGPT subscription |
 | OpenRouter | `https://openrouter.ai/api/v1` | API key |
 | Venice | `https://api.venice.ai/api/v1` | API key |
 | Moonshot AI | `https://api.moonshot.ai/v1` | API key |
@@ -99,7 +99,7 @@ images as JPEG.
 
 ### ChatGPT Responses (subscription)
 
-`POST https://chatgpt.com/backend-api/codex/responses`
+`POST https://api.openai.com/v1/responses`
 
 | Setting | Value | Why |
 |---|---|---|

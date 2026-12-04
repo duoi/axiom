@@ -157,6 +157,7 @@ final class EndpointStore {
         }
     }
     let historyStore: HistoryStore
+    @ObservationIgnored private lazy var modelListClient = ModelListClient()
     var onAppearanceChange: () -> Void = {}
 
     func saveAgentFolder(_ url: URL) {
@@ -275,10 +276,20 @@ final class EndpointStore {
             seededFromDev = true
         }
         if loadedDefault == nil || !loadedEndpoints.contains(where: { $0.id == loadedDefault }) {
-            loadedDefault = ChatEndpointCatalog.resolvedDefault(
-                endpoints: loadedEndpoints,
-                defaultID: loadedDefault
-            )?.id
+            loadedDefault = Self.fallbackReadyEndpoint(in: loadedEndpoints, keys: keys)?.id
+                ?? ChatEndpointCatalog.resolvedDefault(
+                    endpoints: loadedEndpoints,
+                    defaultID: loadedDefault
+                )?.id
+        }
+        if let selected = loadedDefault,
+           let row = loadedEndpoints.first(where: { $0.id == selected }),
+           row.kind == .chatgptSubscription,
+           ChatGPTAuth.parse(keys[row.id] ?? "") == nil,
+           let fallback = Self.fallbackReadyEndpoint(in: loadedEndpoints, keys: keys, excluding: row.id)
+        {
+            loadedDefault = fallback.id
+            seededFromDev = true
         }
         resolvedVisionID = ChatEndpointCatalog.resolvedVision(
             endpoints: loadedEndpoints,
@@ -290,12 +301,17 @@ final class EndpointStore {
         }
         var nextChatModel = loaded.chatModelID
         var nextVisionModel = loaded.visionModelID
-        if nextChatModel.isEmpty,
-           let selected = loadedDefault,
-           let row = loadedEndpoints.first(where: { $0.id == selected }),
-           !ChatEndpointCatalog.isOnDevice(row)
+        if let selected = loadedDefault,
+           let row = loadedEndpoints.first(where: { $0.id == selected })
         {
-            nextChatModel = row.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ChatEndpointCatalog.isOnDevice(row) {
+                nextChatModel = ""
+            } else if nextChatModel.isEmpty || selected != loaded.defaultID {
+                nextChatModel = ModelList.selectModel(
+                    saved: row.model.trimmingCharacters(in: .whitespacesAndNewlines),
+                    models: row.availableModels
+                )
+            }
         }
         if nextVisionModel.isEmpty,
            let visionID = resolvedVisionID,
@@ -338,7 +354,8 @@ final class EndpointStore {
         debugToolsEnabled = DebugSettings.loadEnabled(from: defaults)
         reasoningEffort = ReasoningEffort.load(from: defaults)
         requestTimeoutSeconds = ChatTimeoutSettings.load(from: defaults)
-        historyStore = HistoryStore(root: historyRoot)
+        let isTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        historyStore = HistoryStore(root: historyRoot, persistAsync: !isTest)
         if ChatSettings.loadOnDevice(from: defaults) {
             ChatSettings.saveOnDevice(false, to: defaults)
         }
@@ -399,9 +416,11 @@ final class EndpointStore {
         let hasImage = messages.contains { !$0.imageJPEGs.isEmpty }
         let selection = sendSelection(hasImage: hasImage)
         let vision = visionCredentials()
+        // Only query FoundationModels availability when On-device is actually selected.
+        let availability: OnDeviceAvailability = selection.usesOnDevice ? OnDeviceChat.availability : .available
         return ChatRouting.decide(
             onDevice: selection.usesOnDevice,
-            availability: OnDeviceChat.availability,
+            availability: availability,
             cloud: cloudTarget(for: selection, hasImage: hasImage),
             hasImage: hasImage,
             visionConfigured: vision.isComplete,
@@ -440,6 +459,13 @@ final class EndpointStore {
     }
 
     var blockingMessage: String? {
+        // Signing into ChatGPT is optional; only show a sign-in error when the user explicitly tries to send to it.
+        if let selected = selectedEndpoint,
+           selected.kind == .chatgptSubscription,
+           ChatGPTAuth.parse(apiKey(for: selected.id)) == nil
+        {
+            return nil
+        }
         switch route(for: []) {
         case .blocked(let message):
             return message
@@ -546,9 +572,12 @@ final class EndpointStore {
             return rejection
         }
         if let index = endpoints.firstIndex(where: { $0.id == updated.id }) {
+            let existing = endpoints[index]
             if updated.availableModels.isEmpty {
-                updated.availableModels = endpoints[index].availableModels
+                updated.availableModels = existing.availableModels
             }
+            updated.prefersAgent = existing.prefersAgent
+            updated.enablesTools = existing.enablesTools
             endpoints[index] = updated
         } else {
             endpoints.append(updated)
@@ -576,6 +605,12 @@ final class EndpointStore {
     func clearChatSecret(id: UUID) {
         apiKeys[id] = ""
         secrets.delete(KeychainStore.chatAccount(for: id))
+        if defaultEndpointID == id,
+           endpoints.first(where: { $0.id == id })?.kind == .chatgptSubscription,
+           let fallback = Self.fallbackReadyEndpoint(in: endpoints, keys: apiKeys, excluding: id)
+        {
+            setDefault(fallback.id)
+        }
     }
 
     func applyListedModels(
@@ -613,13 +648,11 @@ final class EndpointStore {
                 replaceChatSecret(secret, id: id)
             }
         }
-        let client = ModelListClient()
-        let result = await client.list(
+        let result = await modelListClient.list(
             endpoint: endpoint,
             secret: secret,
             allowedCleartextHosts: allowedCleartextHosts
         )
-        client.session.finishTasksAndInvalidate()
         applyListedModels(
             result.models,
             to: id,
@@ -635,10 +668,11 @@ final class EndpointStore {
         modelListErrors[id] = nil
         secrets.delete(KeychainStore.chatAccount(for: id))
         if defaultEndpointID == id {
-            defaultEndpointID = ChatEndpointCatalog.resolvedDefault(
-                endpoints: endpoints,
-                defaultID: nil
-            )?.id
+            defaultEndpointID = Self.fallbackReadyEndpoint(in: endpoints, keys: apiKeys)?.id
+                ?? ChatEndpointCatalog.resolvedDefault(
+                    endpoints: endpoints,
+                    defaultID: nil
+                )?.id
             if let next = endpoints.first(where: { $0.id == defaultEndpointID }) {
                 chatModelID = ChatEndpointCatalog.isOnDevice(next)
                     ? ""
@@ -671,6 +705,26 @@ final class EndpointStore {
 
     func apiKey(for id: UUID) -> String {
         apiKeys[id] ?? ""
+    }
+
+    private static func fallbackReadyEndpoint(
+        in endpoints: [ChatEndpoint],
+        keys: [UUID: String],
+        excluding excludedID: UUID? = nil
+    ) -> ChatEndpoint? {
+        if let cloud = endpoints.first(where: { endpoint in
+            guard endpoint.id != excludedID, !ChatEndpointCatalog.isOnDevice(endpoint) else {
+                return false
+            }
+            let secret = keys[endpoint.id] ?? ""
+            if endpoint.kind == .chatgptSubscription {
+                return ChatGPTAuth.parse(secret) != nil
+            }
+            return !ChatEndpointCatalog.requiresAPIKey(endpoint) || !secret.isEmpty
+        }) {
+            return cloud
+        }
+        return endpoints.first(where: { $0.id == ChatEndpointCatalog.onDeviceID && $0.id != excludedID })
     }
 
     private func persistCatalog() {

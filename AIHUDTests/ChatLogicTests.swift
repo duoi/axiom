@@ -1232,7 +1232,7 @@ import Testing
         presetID: "chatgpt"
     )
     let secret = ChatGPTAuth.serialize(
-        ChatGPTAuth.Credential(refresh: "r", access: "a", expires: 9_999_999_999_999, accountId: "acct")
+        ChatGPTAuth.Credential(refresh: "r", access: "a", expires: 9_999_999_999_999, accountId: "acct", clientId: "oaiapp_test")
     )
     let target = ChatEndpointCatalog.target(
         endpoint: chatgpt,
@@ -1247,7 +1247,7 @@ import Testing
     }
     #expect(kind == .chatgptResponses)
     #expect(model == "gpt-5.4")
-    #expect(url.absoluteString == "https://chatgpt.com/backend-api/codex/responses")
+    #expect(url.absoluteString == "https://api.openai.com/v1/responses")
     #expect(
         ChatRouting.decide(onDevice: false, availability: .available, cloud: target) == .cloud(target)
     )
@@ -1381,12 +1381,13 @@ import Testing
 }
 
 @Test func chatgptCredentialParsesWithoutTreatingAnAPIKeyAsOAuth() {
-    let credential = ChatGPTAuth.Credential(refresh: "r", access: "a", expires: 100, accountId: "acct")
+    let credential = ChatGPTAuth.Credential(refresh: "r", access: "a", expires: 100, accountId: "acct", clientId: "oaiapp_test")
     let json = ChatGPTAuth.serialize(credential)
     #expect(ChatGPTAuth.parse(json)?.accountId == "acct")
+    #expect(ChatGPTAuth.parse(json)?.clientId == "oaiapp_test")
     #expect(ChatGPTAuth.parse("sk-live") == nil)
     #expect(!ChatGPTAuth.isFresh(credential, now: 200))
-    let fresh = ChatGPTAuth.Credential(refresh: "r", access: "a", expires: 10_000, accountId: "acct")
+    let fresh = ChatGPTAuth.Credential(refresh: "r", access: "a", expires: 10_000, accountId: "acct", clientId: "oaiapp_test")
     #expect(ChatGPTAuth.isFresh(fresh, now: 1))
 }
 
@@ -1632,7 +1633,7 @@ import Testing
     #expect(ChatGPTAuth.accountID(from: "not-a-jwt") == nil)
     #expect(ChatGPTAuth.parse("{\"type\":\"oauth\"}") == nil)
     #expect(ChatGPTAuth.parse("{\"type\":\"oauth\",\"refresh\":\"\",\"access\":\"a\",\"expires\":1}") == nil)
-    let emptyAccess = ChatGPTAuth.Credential(refresh: "r", access: "", expires: 9_999_999_999, accountId: nil)
+    let emptyAccess = ChatGPTAuth.Credential(refresh: "r", access: "", expires: 9_999_999_999, accountId: nil, clientId: "oaiapp_test")
     #expect(!ChatGPTAuth.isFresh(emptyAccess, now: 1))
     let connect = ChatGPTAuth.startConnect()
     #expect(connect.url.absoluteString.contains("client_id="))
@@ -2219,7 +2220,7 @@ import Testing
     #expect(!chatgpt.isComplete)
     #expect(ModelChoice.pick(chat: chat, vision: chatgpt, hasImage: true) == chat)
     let secret = ChatGPTAuth.serialize(
-        ChatGPTAuth.Credential(refresh: "r", access: "a", expires: 9_999_999_999, accountId: "acct")
+        ChatGPTAuth.Credential(refresh: "r", access: "a", expires: 9_999_999_999, accountId: "acct", clientId: "oaiapp_test")
     )
     let signedIn = ServiceCredentials(
         url: ChatGPTAuth.apiBase,
@@ -2495,7 +2496,7 @@ import Testing
     )
     let vision = UUID()
     let secret = ChatGPTAuth.serialize(
-        ChatGPTAuth.Credential(refresh: "r", access: "a", expires: 9_999_999_999, accountId: "acct")
+        ChatGPTAuth.Credential(refresh: "r", access: "a", expires: 9_999_999_999, accountId: "acct", clientId: "oaiapp_test")
     )
     let items = HUDModelMenu.items(
         endpoints: [ChatEndpointCatalog.onDeviceEndpoint, chatgpt],
@@ -3394,4 +3395,328 @@ private func streamed(host: String, status: Int = 200, body: String) async throw
     #expect(events.contains { if case .toolCalls(let calls, _) = $0 { calls.first?.name == "read" } else { false } })
     // A non-200 shows the provider's message.
     #expect(try await streamed(host: "err.test", status: 500, body: #"{"error":{"message":"boom"}}"#) == [.failure("boom")])
+}
+
+@Test func dismissingScreenOrVoiceLipLeavesUnderlyingBlockingMessageUntouched() {
+    var screenState = HUDErrorLip.State(
+        phase: .composing,
+        errorMessage: nil,
+        screenNotice: HUDErrorLip.screenFailed,
+        voiceStatus: nil,
+        dismissed: false
+    )
+    HUDErrorLip.dismiss(&screenState, blockingMessage: nil)
+    #expect(screenState.screenNotice == nil)
+    #expect(!screenState.dismissed)
+
+    var voiceState = HUDErrorLip.State(
+        phase: .composing,
+        errorMessage: nil,
+        screenNotice: nil,
+        voiceStatus: VoiceStatusCopy.micDenied,
+        dismissed: false
+    )
+    HUDErrorLip.dismiss(&voiceState, blockingMessage: nil)
+    #expect(voiceState.voiceStatus == nil)
+    #expect(!voiceState.dismissed)
+    #expect(
+        HUDErrorLip.message(
+            phase: voiceState.phase,
+            blockingMessage: DebugRouting.missingKey,
+            screenNotice: voiceState.screenNotice,
+            voiceStatus: voiceState.voiceStatus,
+            dismissed: voiceState.dismissed
+        )?.source == .blocking
+    )
+}
+
+@Test @MainActor func attachmentErrorDuringFinishedReplyDoesNotDivergeErrorMessageFromPhase() {
+    let model = HUDModel(store: EndpointStore.isolated())
+    model.session = DebugRouting.apply("finished", to: Session())
+    model.reportAttachmentError(.tooLarge)
+    #expect(model.session.phase == .finished)
+    #expect(model.session.errorMessage == nil)
+}
+
+@Test func signInWithChatGPTUsesOfficialDynamicClientAndPublicAPI() throws {
+    #expect(ChatGPTAuth.apiBase == "https://api.openai.com/v1")
+    #expect(ChatGPTAuth.authorizeURL == "https://auth.openai.com/api/accounts/authorize")
+    #expect(ChatGPTAuth.tokenURL == "https://auth.openai.com/api/accounts/oauth/token")
+
+    let initial = ChatGPTAuth.startConnect(
+        redirectURI: "http://127.0.0.1:43210/auth/callback",
+        hostID: "host-123"
+    )
+    let components = try #require(URLComponents(url: initial.url, resolvingAgainstBaseURL: false))
+    let query = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+    #expect(query["client_id"] == "dynamic_agent_client")
+    #expect(query["agent_name_hint"] == "Axiom")
+    #expect(query["ext_agent_host_id"] == "host-123")
+    #expect(query["resource"] == "https://api.openai.com/v1")
+    #expect(query["redirect_uri"] == "http://127.0.0.1:43210/auth/callback")
+    #expect(query["scope"]?.contains("chatgpt.tokens.use.direct") == true)
+    #expect(query["scope"]?.contains("resource.invoke") == true)
+    #expect(query["code_challenge_method"] == "S256")
+    #expect(!(query["nonce"] ?? "").isEmpty)
+    #expect(query["codex_cli_simplified_flow"] == nil)
+
+    let reauth = ChatGPTAuth.startConnect(
+        redirectURI: "http://127.0.0.1:43210/auth/callback",
+        clientID: "oaiapp_existing",
+        hostID: "host-123",
+        idTokenHint: "id.tok.en"
+    )
+    let reauthQuery = Dictionary(
+        uniqueKeysWithValues: (URLComponents(url: reauth.url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+            .map { ($0.name, $0.value ?? "") }
+    )
+    #expect(reauthQuery["client_id"] == "oaiapp_existing")
+    #expect(reauthQuery["agent_name_hint"] == nil)
+    #expect(reauthQuery["id_token_hint"] == "id.tok.en")
+
+    let parsed = try ChatGPTAuth.parseAuthorizationInput(
+        "http://127.0.0.1:43210/auth/callback?code=abc&state=st&client_id=oaiapp_new"
+    )
+    #expect(parsed.code == "abc")
+    #expect(parsed.state == "st")
+    #expect(parsed.clientId == "oaiapp_new")
+
+    // Legacy Codex tokens (without an issued clientId) require re-signing in.
+    #expect(ChatGPTAuth.parse(#"{"type":"oauth","refresh":"r","access":"a","expires":9999999999}"#) == nil)
+}
+
+@Test func legacyCodexChatGPTEndpointMigratesToOpenAIAPIAndFiltersOldModels() {
+    let legacy = ChatEndpoint(
+        id: UUID(),
+        name: "ChatGPT",
+        completionsURL: "https://chatgpt.com/backend-api/codex",
+        model: "gpt-5.4",
+        systemPrompt: "",
+        kind: .chatgptSubscription,
+        presetID: "chatgpt"
+    )
+    let migrated = ChatEndpointCatalog.ensuringCatalog([legacy])
+    let chatgpt = migrated.first { $0.kind == .chatgptSubscription }
+    #expect(chatgpt?.completionsURL == "https://api.openai.com/v1")
+
+    let payload = Data("""
+    {
+      "models": [
+        {"slug": "gpt-4o", "visibility": "list"},
+        {"slug": "gpt-5.2", "visibility": "list"},
+        {"slug": "gpt-5.4", "visibility": "list"},
+        {"slug": "gpt-5.6", "visibility": "list"},
+        {"slug": "internal-model", "visibility": "hide"},
+        {"slug": "gpt-5.5", "visibility": "none"}
+      ]
+    }
+    """.utf8)
+    let parsed = ModelList.parseChatGPT(payload)
+    #expect(parsed == ["gpt-5.6", "gpt-5.4"])
+
+    let standard = Data("""
+    {"data":[{"id":"gpt-4o"},{"id":"gpt-5.4"},{"id":"gpt-5.6"}]}
+    """.utf8)
+    #expect(ModelList.parseChatGPT(standard) == ["gpt-5.6", "gpt-5.4"])
+}
+
+@Test func oauthCallbackServerBindsEphemeralLoopbackPortAndCancelsCleanly() async throws {
+    let server = OAuthCallbackServer()
+    let redirectURI = try await server.start()
+    #expect(redirectURI.hasPrefix("http://127.0.0.1:"))
+    #expect(redirectURI.hasSuffix("/auth/callback"))
+    server.cancel()
+}
+
+@Test @MainActor func saveEndpointPreservesAgentModeFlagsOnEdit() {
+    let suiteName = "axiom-preserve-agent-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defaults.removePersistentDomain(forName: suiteName)
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    var memory: [String: String] = [:]
+    let secrets = SecretStore(
+        read: { memory[$0] },
+        write: { memory[$1] = $0 },
+        delete: { memory.removeValue(forKey: $0) }
+    )
+    let store = EndpointStore(defaults: defaults, secrets: secrets, historyRoot: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+    let id = UUID()
+    let initial = ChatEndpoint(
+        id: id,
+        name: "OpenAI",
+        completionsURL: "https://api.openai.com/v1",
+        model: "gpt-5.4",
+        systemPrompt: ""
+    )
+    #expect(store.saveEndpoint(initial, apiKey: "sk-test") == nil)
+    store.setAgentMode(id: id, on: true)
+    #expect(store.endpoints.first(where: { $0.id == id })?.prefersAgent == true)
+
+    // Simulates EndpointEditorView.drafted() saving a name/prompt edit.
+    let edited = ChatEndpoint(
+        id: id,
+        name: "OpenAI Renamed",
+        completionsURL: "https://api.openai.com/v1",
+        model: "gpt-5.4",
+        systemPrompt: "Be concise."
+    )
+    #expect(store.saveEndpoint(edited, apiKey: "sk-test") == nil)
+    let saved = store.endpoints.first(where: { $0.id == id })
+    #expect(saved?.name == "OpenAI Renamed")
+    #expect(saved?.prefersAgent == true)
+    #expect(saved?.enablesTools == true)
+}
+
+@Test func anthropicToolUsePreservesNonStringJSONInputTypes() throws {
+    let call = ToolCall(
+        id: "toolu_1",
+        name: "read",
+        arguments: #"{"path":"notes.md","offset":2,"limit":10,"recursive":true}"#
+    )
+    let request = ChatRequest(
+        url: URL(string: "https://api.anthropic.com/v1/messages")!,
+        model: "claude-sonnet-5",
+        apiKey: "sk-ant",
+        messages: [
+            OutboundMessage(role: "user", text: "Read notes", imageJPEGs: []),
+            OutboundMessage(role: "assistant", text: "", imageJPEGs: [], toolCalls: [call]),
+            OutboundMessage(role: "tool", text: "2|hello", imageJPEGs: [], toolCallID: "toolu_1"),
+        ],
+        tools: AgentTools.definitions
+    )
+    let data = try JSONEncoder().encode(AnthropicBody(request: request))
+    let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let messages = try #require(object["messages"] as? [[String: Any]])
+    let assistantContent = try #require(messages[1]["content"] as? [[String: Any]])
+    let toolUse = try #require(assistantContent.first)
+    let input = try #require(toolUse["input"] as? [String: Any])
+    #expect(input["path"] as? String == "notes.md")
+    #expect(input["offset"] as? Int == 2)
+    #expect(input["limit"] as? Int == 10)
+    #expect(input["recursive"] as? Bool == true)
+}
+
+@Test func chatgptHostIDUsesURNUUIDAndUpgradesLegacyBareUUID() {
+    let suite = "axiom-host-id-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let generated = ChatGPTAuth.hostID(defaults: defaults)
+    #expect(generated.hasPrefix("urn:uuid:"))
+    #expect(ChatGPTAuth.hostID(defaults: defaults) == generated)
+
+    let bare = "00000000-0000-4000-8000-000000000001"
+    defaults.set(bare, forKey: ChatGPTAuth.hostIDKey)
+    let upgraded = ChatGPTAuth.hostID(defaults: defaults)
+    #expect(upgraded == "urn:uuid:\(bare)")
+    #expect(defaults.string(forKey: ChatGPTAuth.hostIDKey) == "urn:uuid:\(bare)")
+}
+
+@Test @MainActor func unsignedInChatGPTDoesNotShowPersistentBlockingErrorAndFallsBackToReadyProvider() {
+    let suite = "axiom-chatgpt-optional-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let chatgpt = ChatEndpoint(
+        id: UUID(),
+        name: "ChatGPT",
+        completionsURL: ChatGPTAuth.apiBase,
+        model: "gpt-5.4",
+        systemPrompt: "",
+        kind: .chatgptSubscription,
+        presetID: "chatgpt",
+        availableModels: ["gpt-5.4"]
+    )
+    let openai = ChatEndpoint(
+        id: UUID(),
+        name: "OpenAI",
+        completionsURL: "https://api.openai.com/v1",
+        model: "gpt-5.4",
+        systemPrompt: "",
+        kind: .openaiCompatible,
+        presetID: "openai",
+        availableModels: ["gpt-5.4"]
+    )
+    ChatEndpointCatalog.save(
+        endpoints: [ChatEndpointCatalog.onDeviceEndpoint, chatgpt, openai],
+        defaultID: chatgpt.id,
+        chatModelID: "gpt-5.4",
+        to: defaults
+    )
+    var memory: [String: String] = [
+        KeychainStore.chatAccount(for: openai.id): "sk-live"
+    ]
+    let secrets = SecretStore(
+        read: { memory[$0] },
+        write: { memory[$1] = $0 },
+        delete: { memory.removeValue(forKey: $0) }
+    )
+    let store = EndpointStore(
+        defaults: defaults,
+        secrets: secrets,
+        historyRoot: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    )
+    #expect(store.defaultEndpointID == openai.id)
+    #expect(store.blockingMessage == nil)
+
+    // Even if ChatGPT is explicitly chosen without signing in, idle HUD shows no error lip;
+    // only an explicit send attempt is blocked.
+    store.setDefault(chatgpt.id)
+    #expect(store.blockingMessage == nil)
+    #expect(
+        store.route(for: [OutboundMessage(role: "user", text: "hi", imageJPEGs: [])])
+            == .cloud(.blocked("Sign in to ChatGPT in Settings"))
+    )
+
+    // Disconnecting ChatGPT moves away from it rather than sticking on an error state.
+    store.clearChatSecret(id: chatgpt.id)
+    #expect(store.defaultEndpointID == openai.id)
+    #expect(store.blockingMessage == nil)
+}
+
+@Test func incrementalMarkdownCacheMatchesFullParseAcrossStreamedChunks() {
+    let full = """
+    # Heading One
+
+    Here is a plain paragraph without any special punctuation at all.
+    - First item with **bold** and `inline()` code.
+    - Second plain bullet item.
+
+    ```swift
+    func greet(_ name: String) -> String {
+        return "Hello, \\(name)"
+    }
+    ```
+
+    Closing summary line with _italics_ and plain tail.
+    """
+    var cache = ReplyMarkdown.IncrementalCache()
+    var accumulated = ""
+    let chunks = full.split(separator: " ", omittingEmptySubsequences: false).enumerated().map { idx, part in
+        idx == 0 ? String(part) : " " + String(part)
+    }
+    for chunk in chunks {
+        accumulated += chunk
+        let incremental = cache.attributed(accumulated)
+        let direct = ReplyMarkdown.attributed(accumulated)
+        #expect(incremental == direct)
+    }
+    // Resetting to a shorter unrelated reply also matches direct parse.
+    let nextReply = "Fresh short answer."
+    #expect(cache.attributed(nextReply) == ReplyMarkdown.attributed(nextReply))
+}
+
+@Test func oauthCallbackServerReturnsNotFoundStatusLineForUnknownPath() async throws {
+    let server = OAuthCallbackServer()
+    let redirectURI = try await server.start()
+    defer { server.cancel() }
+    let base = try #require(URL(string: redirectURI))
+    let port = try #require(base.port)
+    let url = try #require(URL(string: "http://127.0.0.1:\(port)/favicon.ico"))
+    let (_, response) = try await URLSession.shared.data(from: url)
+    let http = try #require(response as? HTTPURLResponse)
+    #expect(http.statusCode == 404)
+    #expect(HTTPURLResponse.localizedString(forStatusCode: http.statusCode).lowercased().contains("not found"))
 }

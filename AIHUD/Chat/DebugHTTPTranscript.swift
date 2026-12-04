@@ -235,23 +235,22 @@ enum DebugTranscriptRedaction: Sendable {
         string.hasPrefix("data:image/") && string.count > 200
     }
 
+    private static let bearerLiteralRegexes: [NSRegularExpression] = [
+        #"Bearer\s+[A-Za-z0-9._\-]+"#,
+        #"sk-[A-Za-z0-9\-]+"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+
     private static func redactBearerLiterals(in text: String) -> String {
         // Fallback for non-JSON SSE/error text that embeds Authorization-style tokens.
         var result = text
-        let patterns = [
-            #"Bearer\s+[A-Za-z0-9._\-]+"#,
-            #"sk-[A-Za-z0-9\-]+"#,
-        ]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
-                let range = NSRange(result.startIndex..<result.endIndex, in: result)
-                result = regex.stringByReplacingMatches(
-                    in: result,
-                    options: [],
-                    range: range,
-                    withTemplate: placeholder
-                )
-            }
+        for regex in bearerLiteralRegexes {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(
+                in: result,
+                options: [],
+                range: range,
+                withTemplate: placeholder
+            )
         }
         return result
     }

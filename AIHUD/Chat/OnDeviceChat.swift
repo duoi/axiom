@@ -3,21 +3,44 @@ import FoundationModels
 import ImageIO
 
 enum OnDeviceChat {
+    private final class AvailabilityCache: @unchecked Sendable {
+        let lock = NSLock()
+        var value: OnDeviceAvailability?
+        var fetchedAt: TimeInterval = 0
+    }
+
+    private static let availabilityCache = AvailabilityCache()
+    private static let availabilityTTL: TimeInterval = 5
+
     static var availability: OnDeviceAvailability {
+        let now = Date().timeIntervalSinceReferenceDate
+        availabilityCache.lock.lock()
+        if let cached = availabilityCache.value, now - availabilityCache.fetchedAt < availabilityTTL {
+            availabilityCache.lock.unlock()
+            return cached
+        }
+        availabilityCache.lock.unlock()
+
+        let resolved: OnDeviceAvailability
         switch SystemLanguageModel.default.availability {
         case .available:
-            return .available
+            resolved = .available
         case .unavailable(.deviceNotEligible):
-            return .notEligible
+            resolved = .notEligible
         case .unavailable(.appleIntelligenceNotEnabled):
-            return .notEnabled
+            resolved = .notEnabled
         case .unavailable(.modelNotReady):
-            return .notReady
+            resolved = .notReady
         case .unavailable:
-            return .other
+            resolved = .other
         @unknown default:
-            return .other
+            resolved = .other
         }
+        availabilityCache.lock.lock()
+        availabilityCache.value = resolved
+        availabilityCache.fetchedAt = now
+        availabilityCache.lock.unlock()
+        return resolved
     }
 
     static var supportsImages: Bool {

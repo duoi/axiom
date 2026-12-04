@@ -7,43 +7,162 @@ import Speech
 @MainActor
 @Observable
 final class HUDModel {
-    var session = Session()
+    var session = Session() {
+        didSet { syncDerivedPillState() }
+    }
     var stickToBottom = true
     weak var promptEditor: (any PromptEditing)?
+
+    /// Narrow pill-facing flags updated only on value change so streamed tokens do not invalidate pill hosts.
+    private(set) var pillPreset: Preset = .ask
+    private(set) var pillCanPressSend = false
+    private(set) var pillShowsStop = false
+    private(set) var pillShowsComposingOrb = false
+
+    @ObservationIgnored private var replyMarkdownCache = ReplyMarkdown.IncrementalCache()
+    @ObservationIgnored private var cachedReplyText: String = ""
+    @ObservationIgnored private var cachedStyledReply = AttributedString()
+    @ObservationIgnored private var cachedReplyLines = 0
+    @ObservationIgnored private var pendingTokens = ""
+    @ObservationIgnored private var tokenFlushScheduled = false
+
+    var styledDisplayAnswer: AttributedString {
+        ensureReplyCache(for: session.displayAnswer)
+        return cachedStyledReply
+    }
+
+    var wrappedDisplayAnswerLines: Int {
+        ensureReplyCache(for: session.displayAnswer)
+        return cachedReplyLines
+    }
+
+    private func ensureReplyCache(for text: String) {
+        guard text != cachedReplyText else { return }
+        let appended = !cachedReplyText.isEmpty && text.hasPrefix(cachedReplyText)
+        let alreadyOverCap = appended && cachedReplyLines > HUDLayout.replyMaxLines
+        cachedReplyText = text
+        if text.isEmpty {
+            replyMarkdownCache.reset()
+            cachedStyledReply = AttributedString()
+            cachedReplyLines = 0
+            return
+        }
+        let markdown = replyMarkdownCache.attributed(text)
+        let measured = HUDLayout.measuredReply(text, markdown: markdown, knownOverCap: alreadyOverCap)
+        cachedStyledReply = measured.styled
+        cachedReplyLines = measured.lines
+    }
+
+    private func clearReplyCache() {
+        replyMarkdownCache.reset()
+        cachedReplyText = ""
+        cachedStyledReply = AttributedString()
+        cachedReplyLines = 0
+        pendingTokens = ""
+        tokenFlushScheduled = false
+    }
+
+    private func enqueueStreamToken(_ token: String) {
+        pendingTokens += token
+        if session.displayAnswer.isEmpty {
+            flushPendingTokens()
+            return
+        }
+        guard !tokenFlushScheduled else { return }
+        tokenFlushScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.flushPendingTokens()
+            }
+        }
+    }
+
+    private func flushPendingTokens() {
+        tokenFlushScheduled = false
+        guard !pendingTokens.isEmpty else { return }
+        let chunk = pendingTokens
+        pendingTokens = ""
+        applySession { $0.receiveToken(chunk) }
+        onLayout()
+    }
+
+    private func syncDerivedPillState() {
+        let nextPreset = session.preset
+        if pillPreset != nextPreset { pillPreset = nextPreset }
+        let nextStop = session.showsStop
+        if pillShowsStop != nextStop { pillShowsStop = nextStop }
+        let nextCanPress = session.canSend || captureArmed || nextStop
+        if pillCanPressSend != nextCanPress { pillCanPressSend = nextCanPress }
+        let nextOrb = ReplyWaitingChrome.showsComposingOrb(
+            phase: session.phase,
+            answer: session.displayAnswer
+        )
+        if pillShowsComposingOrb != nextOrb { pillShowsComposingOrb = nextOrb }
+    }
 
     let store: EndpointStore
     var onOpenSettings: () -> Void = {}
     var onAddContext: () -> Void = {}
     var onCaptureScreen: () -> Void = {}
+    var onCancelCapture: () -> Void = {}
     var onLayout: () -> Void = {}
     var historyExpanded = false
     var historyExcluded = false
     var splitChipOpacity: CGFloat = 1
+    private enum RequestActivity {
+        case streaming
+        case awaitingApproval(question: String, continuation: CheckedContinuation<Bool, Never>)
+        case runningTool(status: String)
+    }
+
+    private struct ActiveRequest {
+        var task: Task<Void, Never>
+        var activity: RequestActivity = .streaming
+        var restoreArmedCapture: Bool
+    }
+
+    private enum RequestState {
+        case idle
+        case capturingScreen
+        case active(ActiveRequest)
+    }
+
+    var isCapturingScreen: Bool {
+        if case .capturingScreen = requestState { return true }
+        return false
+    }
+
     var screenNotice: String? {
         didSet {
             if screenNotice != oldValue {
-                if screenNotice != nil {
-                    lipDismissed = false
-                }
                 onLayout()
             }
         }
     }
-    var captureArmed = false
-    private var sentArmedCapture = false
-    /// Control-S has already switched Screen/Window since capture was armed.
-    var captureShortcutToggled = false
+    var captureArmState: CaptureArmState = .disarmed {
+        didSet { syncDerivedPillState() }
+    }
+    var captureArmed: Bool {
+        get { captureArmState.isArmed }
+        set { captureArmState = newValue ? .armed(switchedTarget: false) : .disarmed }
+    }
     var cardIsKey = true
     var dictating = false
     /// One status line while an experimental tool runs. Nil leaves the card unchanged.
-    var toolLine: String?
-    private var openContinuation: CheckedContinuation<Bool, Never>?
+    var toolLine: String? {
+        guard case .active(let request) = requestState else { return nil }
+        switch request.activity {
+        case .streaming:
+            return nil
+        case .awaitingApproval(let question, _):
+            return question
+        case .runningTool(let status):
+            return status
+        }
+    }
     var voiceStatus: String? {
         didSet {
             if voiceStatus != oldValue {
-                if voiceStatus != nil {
-                    lipDismissed = false
-                }
                 onLayout()
             }
         }
@@ -77,19 +196,24 @@ final class HUDModel {
         multilineOverride ?? store.usesMultilinePrompt
     }
 
-    private var task: Task<Void, Never>?
-    /// A session holds its delegate and connections until invalidated, so let the old one go.
-    private var clientSession: URLSession? {
-        didSet {
-            if oldValue !== clientSession { oldValue?.finishTasksAndInvalidate() }
+    private var requestState: RequestState = .idle
+    @ObservationIgnored private var sharedChatSession: (session: URLSession, guardDelegate: RedirectGuard, timeout: TimeInterval)?
+
+    private func chatSession() -> URLSession {
+        let timeout = ChatTimeoutSettings.clamp(store.requestTimeoutSeconds)
+        if let existing = sharedChatSession, existing.timeout == timeout {
+            return existing.session
         }
+        sharedChatSession?.session.finishTasksAndInvalidate()
+        let (session, guardDelegate) = ChatClient.makeSession(requestTimeout: timeout)
+        sharedChatSession = (session, guardDelegate, timeout)
+        return session
     }
-    private var redirectGuard: RedirectGuard?
-    private var layoutPending = false
 
     init(store: EndpointStore) {
         self.store = store
         session.preset = store.startingPreset
+        syncDerivedPillState()
     }
 
     func simulateIncomingStream(_ text: String, finish: Bool = true) {
@@ -142,8 +266,6 @@ final class HUDModel {
         captureTargetOverride = snapshot.captureTargetOverride
         multilineOverride = snapshot.multilineOverride
         historyExpanded = snapshot.historyExpanded
-        resolveOpen(false)
-        toolLine = nil
         pushDraftToField(session.draft)
         onLayout()
     }
@@ -217,7 +339,6 @@ final class HUDModel {
 
     func addChip(_ chip: Chip) {
         session.chips.append(chip)
-        session.errorMessage = nil
         if case .failed = session.phase {
             session.phase = .composing
         }
@@ -225,7 +346,6 @@ final class HUDModel {
     }
 
     func reportAttachmentError(_ error: AttachmentError) {
-        lipDismissed = false
         let message: String
         switch error {
         case .tooMany: message = String(localized: "You can attach up to \(AttachmentPolicy.maxFiles) files.")
@@ -234,9 +354,9 @@ final class HUDModel {
         case .unsupported: message = String(localized: "That file type is not supported.")
         case .unreadableImage: message = String(localized: "That image could not be read.")
         }
-        session.errorMessage = message
         switch session.phase {
         case .composing, .failed:
+            lipDismissed = false
             session.phase = .failed(message)
         case .waiting, .streaming, .finished:
             break
@@ -258,8 +378,9 @@ final class HUDModel {
     }
 
     func submit() {
-        guard !session.showsStop else { return }
+        guard !session.showsStop, !isCapturingScreen else { return }
         if captureArmed {
+            requestState = .capturingScreen
             onCaptureScreen()
             return
         }
@@ -267,10 +388,14 @@ final class HUDModel {
     }
 
     func beginSend(jpeg: Data?, name: String, highlightFrame: CGRect? = nil) {
+        if case .capturingScreen = requestState {
+            requestState = .idle
+        }
         let hasImage = jpeg != nil || session.chips.contains { chip in
             if case .jpeg = chip.payload { return true }
             return false
         }
+        let endpointID = store.sendEndpoint(hasImage: hasImage)?.id
         let toolsEnabled = agentToolsEnabled(hasImage: hasImage)
         let prompt = SystemPrompt.composed(
             override: store.sendEndpoint(hasImage: hasImage)?.systemPrompt ?? "",
@@ -304,59 +429,77 @@ final class HUDModel {
                 session.fail(message)
                 onLayout()
             case .ready(let url, let model, let key, let kind):
-                sentArmedCapture = captureArmed
-                captureArmed = false
+                let wasCaptureArmed = captureArmed
+                captureArmState = .disarmed
                 stickToBottom = true
                 onSendBegan()
                 if toolsEnabled {
-                    startAgentLoop(url: url, model: model, apiKey: key, kind: kind, messages: messages)
+                    startAgentLoop(
+                        url: url,
+                        model: model,
+                        apiKey: key,
+                        endpointID: endpointID,
+                        kind: kind,
+                        messages: messages,
+                        restoreArmedCapture: wasCaptureArmed
+                    )
                 } else {
-                    startStream(url: url, model: model, apiKey: key, kind: kind, messages: messages)
+                    startStream(
+                        url: url,
+                        model: model,
+                        apiKey: key,
+                        endpointID: endpointID,
+                        kind: kind,
+                        messages: messages,
+                        restoreArmedCapture: wasCaptureArmed
+                    )
                 }
                 onLayout()
                 focusField()
             }
         case .onDevice:
-            sentArmedCapture = captureArmed
-            captureArmed = false
+            let wasCaptureArmed = captureArmed
+            captureArmState = .disarmed
             stickToBottom = true
             onSendBegan()
-            startOnDeviceStream(messages: messages)
+            startOnDeviceStream(messages: messages, restoreArmedCapture: wasCaptureArmed)
             onLayout()
             focusField()
         }
     }
 
     func stop() {
-        resolveOpen(false)
-        toolLine = nil
+        flushPendingTokens()
+        let shouldRestoreCapture: Bool = if case .active(let request) = requestState {
+            request.restoreArmedCapture
+        } else {
+            false
+        }
+        endActiveRequest(cancelTask: true)
         applySession { $0.stop() }
         if session.phase == .finished {
             persistHistoryIfNeeded()
-        } else if session.phase == .composing, sentArmedCapture {
+        } else if session.phase == .composing, shouldRestoreCapture {
             // Nothing came back, so the prompt goes back to the composer. Its screenshot goes with it.
-            captureArmed = true
+            captureArmState = .armed(switchedTarget: false)
         }
-        task?.cancel()
-        task = nil
         onLayout()
     }
 
     func cancelForQuit() {
-        resolveOpen(false)
-        toolLine = nil
-        task?.cancel()
-        task = nil
+        endActiveRequest(cancelTask: true)
+        sharedChatSession?.session.finishTasksAndInvalidate()
+        sharedChatSession = nil
     }
 
     @discardableResult
     func dismiss(clickOutside: Bool) -> Bool {
+        flushPendingTokens()
         let snapshot = session
         let excluded = historyExcluded
         let hide = session.dismiss(clickOutside: clickOutside)
         if hide {
-            resolveOpen(false)
-            toolLine = nil
+            endActiveRequest(cancelTask: true)
             store.historyStore.record(
                 session: snapshot,
                 excludeFromHistory: excluded,
@@ -368,10 +511,9 @@ final class HUDModel {
             screenNotice = nil
             voiceStatus = nil
             lipDismissed = false
-            captureArmed = false
+            captureArmState = .disarmed
             dictating = false
-            task?.cancel()
-            task = nil
+            clearReplyCache()
         }
         onLayout()
         return hide
@@ -402,7 +544,6 @@ final class HUDModel {
         HUDErrorLip.dismiss(&state, blockingMessage: store.blockingMessage)
         lipDismissed = state.dismissed
         session.phase = state.phase
-        session.errorMessage = state.errorMessage
         screenNotice = state.screenNotice
         voiceStatus = state.voiceStatus
         onLayout()
@@ -437,22 +578,17 @@ final class HUDModel {
     }
 
     func toggleCapture() {
-        captureArmed.toggle()
-        if captureArmed {
-            captureShortcutToggled = false
-        }
+        captureArmState = captureArmState.isArmed ? .disarmed : .armed(switchedTarget: false)
         screenNotice = nil
         onLayout()
     }
 
     func cycleCaptureShortcut() {
         let next = HUDCaptureCycle.advance(
-            armed: captureArmed,
-            target: displayedCaptureTarget,
-            toggledOption: captureShortcutToggled
+            state: captureArmState,
+            target: displayedCaptureTarget
         )
-        captureArmed = next.armed
-        captureShortcutToggled = next.toggledOption
+        captureArmState = next.state
         if next.target != displayedCaptureTarget {
             setCaptureTarget(next.target)
         }
@@ -549,6 +685,9 @@ final class HUDModel {
     }
 
     func reportScreenFailure(_ error: ScreenGrabError) {
+        if case .capturingScreen = requestState {
+            requestState = .idle
+        }
         screenNotice = SendFailureCopy.message(for: error)
         onLayout()
     }
@@ -559,13 +698,14 @@ final class HUDModel {
         view.window?.makeFirstResponder(view)
     }
 
-    private func startOnDeviceStream(messages: [OutboundMessage]) {
-        task?.cancel()
-        clientSession = nil
-        redirectGuard = nil
-        consume(ignoreCancelledURLError: false, failureText: { _ in
-            String(localized: "The on-device model failed.")
-        }) {
+    private func startOnDeviceStream(messages: [OutboundMessage], restoreArmedCapture: Bool) {
+        consume(
+            restoreArmedCapture: restoreArmedCapture,
+            ignoreCancelledURLError: false,
+            failureText: { _ in
+                String(localized: "The on-device model failed.")
+            }
+        ) {
             OnDeviceChat.stream(messages: messages)
         }
     }
@@ -574,15 +714,12 @@ final class HUDModel {
         url: URL,
         model: String,
         apiKey: String,
+        endpointID: UUID?,
         kind: CloudSendKind,
-        messages: [OutboundMessage]
+        messages: [OutboundMessage],
+        restoreArmedCapture: Bool
     ) {
-        task?.cancel()
-        let (session, guardDelegate) = ChatClient.makeSession(
-            requestTimeout: store.requestTimeoutSeconds
-        )
-        clientSession = session
-        redirectGuard = guardDelegate
+        let session = chatSession()
         let effort = store.reasoningEffort
         let request = ChatRequest(
             url: url,
@@ -591,9 +728,13 @@ final class HUDModel {
             messages: messages,
             reasoningEffort: effort
         )
-        consume(ignoreCancelledURLError: true, failureText: { error in
-            SendFailureCopy.message(for: error)
-        }) { [weak self] in
+        consume(
+            restoreArmedCapture: restoreArmedCapture,
+            ignoreCancelledURLError: true,
+            failureText: { error in
+                SendFailureCopy.message(for: error)
+            }
+        ) { [weak self] in
             switch kind {
             case .openaiCompletions:
                 return ChatClient(session: session).stream(request)
@@ -602,7 +743,7 @@ final class HUDModel {
             case .chatgptResponses:
                 let credential = try await ChatGPTAuth.freshCredential(apiKey)
                 let secret = ChatGPTAuth.serialize(credential)
-                if let id = self?.store.endpoints.first(where: { self?.store.apiKey(for: $0.id) == apiKey })?.id {
+                if let id = endpointID, secret != apiKey {
                     self?.store.replaceChatSecret(secret, id: id)
                 }
                 return ChatGPTClient(session: session).stream(
@@ -619,11 +760,13 @@ final class HUDModel {
     }
 
     private func consume(
+        restoreArmedCapture: Bool,
         ignoreCancelledURLError: Bool,
         failureText: @escaping (Error) -> String,
         makeEvents: @escaping () async throws -> AsyncThrowingStream<ChatStreamEvent, Error>
     ) {
-        task = Task { [weak self] in
+        endActiveRequest(cancelTask: true)
+        let task = Task { [weak self] in
             guard let self else { return }
             do {
                 let events = try await makeEvents()
@@ -631,33 +774,44 @@ final class HUDModel {
                     if Task.isCancelled { return }
                     switch event {
                     case .token(let token):
-                        self.applySession { $0.receiveToken(token) }
-                        self.layoutSoon()
+                        self.enqueueStreamToken(token)
                     case .toolCalls:
-                        break
+                        self.flushPendingTokens()
                     case .done:
+                        self.flushPendingTokens()
+                        self.endActiveRequest(cancelTask: false)
                         self.applySession { $0.finish() }
                         self.persistHistoryIfNeeded()
                         self.onLayout()
                         return
                     case .failure(let message):
+                        self.flushPendingTokens()
+                        self.endActiveRequest(cancelTask: false)
                         self.lipDismissed = false
                         self.applySession { $0.fail(message) }
                         self.onLayout()
                         return
                     }
                 }
+                self.flushPendingTokens()
+                self.endActiveRequest(cancelTask: false)
                 self.commitStreamIfNeeded()
             } catch is CancellationError {
                 return
             } catch let error as URLError where ignoreCancelledURLError && error.code == .cancelled {
                 return
             } catch {
+                self.endActiveRequest(cancelTask: false)
                 self.lipDismissed = false
                 self.applySession { $0.fail(failureText(error)) }
                 self.onLayout()
             }
         }
+        requestState = .active(ActiveRequest(
+            task: task,
+            activity: .streaming,
+            restoreArmedCapture: restoreArmedCapture
+        ))
     }
 
     private func applySession(_ mutate: (inout Session) -> Void) {
@@ -674,16 +828,11 @@ final class HUDModel {
         onLayout()
     }
 
-    var hasPendingOpen: Bool { openContinuation != nil }
-
-    /// Each layout re-measures the whole reply. Tokens can arrive many per main-loop turn, so lay out once.
-    private func layoutSoon() {
-        guard !layoutPending else { return }
-        layoutPending = true
-        DispatchQueue.main.async { [weak self] in
-            self?.layoutPending = false
-            self?.onLayout()
+    var hasPendingOpen: Bool {
+        if case .active(let request) = requestState, case .awaitingApproval = request.activity {
+            return true
         }
+        return false
     }
 
     func allowPendingOpen() {
@@ -715,11 +864,13 @@ final class HUDModel {
         url: URL,
         model: String,
         apiKey: String,
+        endpointID: UUID?,
         kind: CloudSendKind,
-        messages initial: [OutboundMessage]
+        messages initial: [OutboundMessage],
+        restoreArmedCapture: Bool
     ) {
-        task?.cancel()
-        task = Task { [weak self] in
+        endActiveRequest(cancelTask: true)
+        let task = Task { [weak self] in
             guard let self else { return }
             var messages = initial
             // ChatGPT refresh tokens are single use, so each step must start from the last refreshed secret.
@@ -728,11 +879,12 @@ final class HUDModel {
                 _ = try await AgentLoop.run(
                     sample: { _ in
                         try Task.checkCancellation()
-                        self.toolLine = nil
+                        self.setRequestActivity(.streaming)
                         let events = try await self.cloudEvents(
                             url: url,
                             model: model,
                             apiKey: &apiKey,
+                            endpointID: endpointID,
                             kind: kind,
                             messages: messages,
                             tools: AgentTools.definitions
@@ -754,39 +906,71 @@ final class HUDModel {
             } catch let error as URLError where error.code == .cancelled {
                 return
             } catch let error as AgentSampleFailure {
+                self.endActiveRequest(cancelTask: false)
                 self.lipDismissed = false
-                self.toolLine = nil
                 self.applySession { $0.fail(error.message) }
                 self.onLayout()
             } catch {
+                self.endActiveRequest(cancelTask: false)
                 self.lipDismissed = false
-                self.toolLine = nil
                 self.applySession { $0.fail(SendFailureCopy.message(for: error)) }
                 self.onLayout()
             }
         }
+        requestState = .active(ActiveRequest(
+            task: task,
+            activity: .streaming,
+            restoreArmedCapture: restoreArmedCapture
+        ))
     }
 
     private func finishAgentTurn() {
-        toolLine = nil
+        endActiveRequest(cancelTask: false)
         applySession { $0.finish() }
         persistHistoryIfNeeded()
         onLayout()
+    }
+
+    private func setRequestActivity(_ activity: RequestActivity) {
+        guard case .active(var request) = requestState else { return }
+        if case .awaitingApproval(_, let continuation) = request.activity {
+            request.activity = activity
+            requestState = .active(request)
+            continuation.resume(returning: false)
+            return
+        }
+        request.activity = activity
+        requestState = .active(request)
+    }
+
+    private func endActiveRequest(cancelTask: Bool) {
+        switch requestState {
+        case .idle:
+            return
+        case .capturingScreen:
+            requestState = .idle
+            onCancelCapture()
+        case .active(let request):
+            requestState = .idle
+            if case .awaitingApproval(_, let continuation) = request.activity {
+                continuation.resume(returning: false)
+            }
+            if cancelTask {
+                request.task.cancel()
+            }
+        }
     }
 
     private func cloudEvents(
         url: URL,
         model: String,
         apiKey: inout String,
+        endpointID: UUID?,
         kind: CloudSendKind,
         messages: [OutboundMessage],
         tools: [AgentToolDefinition]
     ) async throws -> AsyncThrowingStream<ChatStreamEvent, Error> {
-        let (session, guardDelegate) = ChatClient.makeSession(
-            requestTimeout: store.requestTimeoutSeconds
-        )
-        clientSession = session
-        redirectGuard = guardDelegate
+        let session = chatSession()
         let effort = store.reasoningEffort
         let request = ChatRequest(
             url: url,
@@ -804,7 +988,7 @@ final class HUDModel {
         case .chatgptResponses:
             let credential = try await ChatGPTAuth.freshCredential(apiKey)
             let secret = ChatGPTAuth.serialize(credential)
-            if let id = store.endpoints.first(where: { store.apiKey(for: $0.id) == apiKey })?.id {
+            if let id = endpointID, secret != apiKey {
                 store.replaceChatSecret(secret, id: id)
             }
             apiKey = secret
@@ -832,18 +1016,21 @@ final class HUDModel {
             switch event {
             case .token(let token):
                 text += token
-                toolLine = nil
-                applySession { $0.receiveToken(token) }
-                layoutSoon()
+                setRequestActivity(.streaming)
+                enqueueStreamToken(token)
             case .toolCalls(let found, let cut):
+                flushPendingTokens()
                 calls = found
                 truncated = cut
             case .done:
+                flushPendingTokens()
                 return AssembledTools(text: text, calls: calls, truncated: truncated)
             case .failure(let message):
+                flushPendingTokens()
                 throw AgentSampleFailure(message: message)
             }
         }
+        flushPendingTokens()
         return AssembledTools(text: text, calls: calls, truncated: truncated)
     }
 
@@ -920,14 +1107,12 @@ final class HUDModel {
             )
         }
         let host = url.host ?? url.absoluteString
-        toolLine = String(localized: "Fetching \(host)")
+        setRequestActivity(.runningTool(status: String(localized: "Fetching \(host)")))
         onLayout()
-        let (session, guardDelegate) = ChatClient.makeSession(requestTimeout: AgentLoop.toolTimeout)
-        redirectGuard = guardDelegate
-        clientSession = session
+        let session = chatSession()
         do {
             let loaded = try await FetchURLTool.load(url: url, session: session)
-            toolLine = nil
+            setRequestActivity(.streaming)
             onLayout()
             switch loaded {
             case .text(let text):
@@ -936,13 +1121,13 @@ final class HUDModel {
                 return ToolResult(toolCallID: call.id, name: call.name, text: message, isError: true)
             }
         } catch is CancellationError {
-            toolLine = nil
+            setRequestActivity(.streaming)
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
-            toolLine = nil
+            setRequestActivity(.streaming)
             throw CancellationError()
         } catch {
-            toolLine = nil
+            setRequestActivity(.streaming)
             onLayout()
             return ToolResult(toolCallID: call.id, name: call.name, text: String(localized: "The fetch failed."), isError: true)
         }
@@ -950,12 +1135,12 @@ final class HUDModel {
 
     private func searchFolder(_ call: ToolCall) async throws -> ToolResult {
         let arguments = AgentTools.stringObject(from: call.arguments)
-        toolLine = AgentTools.folderStatus(name: call.name, arguments: arguments)
+        setRequestActivity(.runningTool(status: AgentTools.folderStatus(name: call.name, arguments: arguments)))
         onLayout()
         let root = FolderGrant.url(from: .standard)
         let started = root?.startAccessingSecurityScopedResource() ?? false
         if let root, !started, !FileManager.default.isReadableFile(atPath: root.path) {
-            toolLine = nil
+            setRequestActivity(.streaming)
             onLayout()
             return ToolResult(
                 toolCallID: call.id,
@@ -973,28 +1158,37 @@ final class HUDModel {
             FolderSearch.run(root: root, name: call.name, arguments: arguments)
         }.value
         try Task.checkCancellation()
-        toolLine = nil
+        setRequestActivity(.streaming)
         onLayout()
         return ToolResult(toolCallID: call.id, name: call.name, text: hit.text, isError: hit.isError)
     }
 
     /// Shows `question` on the card and waits for Allow or Deny.
     private func approve(_ question: String) async throws -> Bool {
-        toolLine = question
-        onLayout()
         let allowed = await withCheckedContinuation { continuation in
-            openContinuation = continuation
+            if case .active(var request) = requestState {
+                request.activity = .awaitingApproval(question: question, continuation: continuation)
+                requestState = .active(request)
+                onLayout()
+            } else {
+                continuation.resume(returning: false)
+            }
         }
         try Task.checkCancellation()
-        toolLine = nil
+        setRequestActivity(.streaming)
         onLayout()
         return allowed
     }
 
     private func resolveOpen(_ allowed: Bool) {
-        let continuation = openContinuation
-        openContinuation = nil
-        continuation?.resume(returning: allowed)
+        guard case .active(var request) = requestState,
+              case .awaitingApproval(_, let continuation) = request.activity
+        else {
+            return
+        }
+        request.activity = .streaming
+        requestState = .active(request)
+        continuation.resume(returning: allowed)
     }
 }
 

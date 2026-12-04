@@ -2,11 +2,13 @@ import Foundation
 
 enum AnthropicParser {
     static func parse(line: String) -> SSEParser.Event {
-        let object: [String: Any]
         switch SSEParser.line(line) {
         case .event(let event): return event
-        case .object(let parsed): object = parsed
+        case .object(let parsed): return parse(object: parsed)
         }
+    }
+
+    static func parse(object: [String: Any]) -> SSEParser.Event {
         let type = object["type"] as? String
         if type == "message_stop" {
             return .done
@@ -29,7 +31,11 @@ struct AnthropicClient: Sendable {
     let session: URLSession
 
     func stream(_ request: ChatRequest) -> AsyncThrowingStream<ChatStreamEvent, Error> {
-        SSEStream.run(session: session, wire: .anthropic, parse: AnthropicParser.parse(line:)) {
+        SSEStream.run(
+            session: session,
+            wire: .anthropic,
+            parseObject: AnthropicParser.parse(object:)
+        ) {
             var urlRequest = URLRequest(url: request.url)
             urlRequest.httpMethod = "POST"
             urlRequest.setValue(request.apiKey, forHTTPHeaderField: "x-api-key")
@@ -61,7 +67,7 @@ struct AnthropicBody: Encodable {
         var source: Source?
         var id: String? = nil
         var name: String? = nil
-        var input: [String: String]? = nil
+        var input: [String: JSONValue]? = nil
         var toolUseID: String? = nil
         var content: String? = nil
         var isError: Bool? = nil
@@ -188,7 +194,7 @@ struct AnthropicBody: Encodable {
                         type: "tool_use",
                         id: call.id,
                         name: call.name,
-                        input: AgentTools.stringObject(from: call.arguments)
+                        input: JSONValue.object(fromJSONString: call.arguments)
                     )
                 )
             }
@@ -211,5 +217,65 @@ struct AnthropicBody: Encodable {
         try container.encode(messages, forKey: .messages)
         try container.encodeIfPresent(thinking, forKey: .thinking)
         try container.encodeIfPresent(tools, forKey: .tools)
+    }
+}
+
+enum JSONValue: Equatable, Sendable, Encodable {
+    case string(String)
+    case int(Int)
+    case double(Double)
+    case bool(Bool)
+    case array([JSONValue])
+    case object([String: JSONValue])
+    case null
+
+    static func object(fromJSONString raw: String) -> [String: JSONValue] {
+        guard let data = raw.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return [:] }
+        var out: [String: JSONValue] = [:]
+        for (key, value) in parsed {
+            out[key] = from(value)
+        }
+        return out
+    }
+
+    private static func from(_ value: Any) -> JSONValue {
+        switch value {
+        case let string as String:
+            return .string(string)
+        case let number as NSNumber:
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return .bool(number.boolValue)
+            }
+            if floor(number.doubleValue) == number.doubleValue,
+               number.doubleValue >= Double(Int.min),
+               number.doubleValue <= Double(Int.max)
+            {
+                return .int(number.intValue)
+            }
+            return .double(number.doubleValue)
+        case let array as [Any]:
+            return .array(array.map(from))
+        case let dict as [String: Any]:
+            var out: [String: JSONValue] = [:]
+            for (k, v) in dict { out[k] = from(v) }
+            return .object(out)
+        default:
+            return .null
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let value): try container.encode(value)
+        case .int(let value): try container.encode(value)
+        case .double(let value): try container.encode(value)
+        case .bool(let value): try container.encode(value)
+        case .array(let value): try container.encode(value)
+        case .object(let value): try container.encode(value)
+        case .null: try container.encodeNil()
+        }
     }
 }

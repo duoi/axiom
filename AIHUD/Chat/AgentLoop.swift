@@ -228,25 +228,31 @@ enum FetchURLPolicy {
         return "\(head)\n\n\(notice)\n\n\(tail)"
     }
 
+    private static let scriptRegex = try! NSRegularExpression(pattern: #"<script\b[^>]*>.*?</script>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private static let styleRegex = try! NSRegularExpression(pattern: #"<style\b[^>]*>.*?</style>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private static let tagRegex = try! NSRegularExpression(pattern: #"<[^>]+>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private static let whitespaceRegex = try! NSRegularExpression(pattern: #"\s+"#)
+
     static func readableText(_ body: String, contentType: String?) -> String {
         let html = contentType?.localizedCaseInsensitiveContains("html") == true
             || body.range(of: "<html", options: .caseInsensitive) != nil
             || body.range(of: "<body", options: .caseInsensitive) != nil
         guard html else { return body }
         var text = body
-        text = replacing(text, pattern: #"(?is)<script\b[^>]*>.*?</script>"#)
-        text = replacing(text, pattern: #"(?is)<style\b[^>]*>.*?</style>"#)
-        text = replacing(text, pattern: #"(?is)<[^>]+>"#)
+        text = replacing(text, regex: scriptRegex)
+        text = replacing(text, regex: styleRegex)
+        text = replacing(text, regex: tagRegex)
         text = text.replacingOccurrences(of: "&nbsp;", with: " ")
         text = text.replacingOccurrences(of: "&amp;", with: "&")
         text = text.replacingOccurrences(of: "&lt;", with: "<")
         text = text.replacingOccurrences(of: "&gt;", with: ">")
-        text = replacing(text, pattern: #"\s+"#, template: " ")
+        text = replacing(text, regex: whitespaceRegex, template: " ")
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func replacing(_ text: String, pattern: String, template: String = " ") -> String {
-        text.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
+    private static func replacing(_ text: String, regex: NSRegularExpression, template: String = " ") -> String {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }
 
     private static func normalizedHost(_ url: URL) -> String? {
@@ -260,23 +266,19 @@ enum FetchURLTool {
         case failed(String)
     }
 
+    private static let maxBytes = 1_000_000
+
     static func load(url: URL, session: URLSession) async throws -> Load {
         var request = URLRequest(url: url)
         request.timeoutInterval = AgentLoop.toolTimeout
         request.setValue("text/plain, text/html;q=0.9", forHTTPHeaderField: "Accept")
         do {
-            let (bytes, response) = try await session.bytes(for: request)
+            let (limited, response) = try await fetchBounded(request: request, session: session, limit: maxBytes)
             guard let http = response as? HTTPURLResponse else {
                 return .failed(String(localized: "The fetch failed."))
             }
             if http.statusCode != 200 {
                 return .failed(String(localized: "The fetch failed (\(http.statusCode))."))
-            }
-            // Stop at 1 MB instead of downloading a large file whole.
-            var limited = Data()
-            for try await byte in bytes {
-                limited.append(byte)
-                if limited.count >= 1_000_000 { break }
             }
             let raw = String(decoding: limited, as: UTF8.self)
             let type = http.value(forHTTPHeaderField: "Content-Type")
@@ -289,6 +291,133 @@ enum FetchURLTool {
             return .failed(String(localized: "The fetch timed out."))
         } catch {
             return .failed(String(localized: "The fetch failed."))
+        }
+    }
+
+    private static func fetchBounded(
+        request: URLRequest,
+        session: URLSession,
+        limit: Int
+    ) async throws -> (Data, URLResponse) {
+        let collector = BoundedFetchDelegate(limit: limit)
+        let task = session.dataTask(with: request)
+        task.delegate = collector
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                collector.start(task: task, continuation: continuation)
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private final class BoundedFetchDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let limit: Int
+        private let lock = NSLock()
+        private var data = Data()
+        private var response: URLResponse?
+        private var reachedLimit = false
+        private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+
+        init(limit: Int) {
+            self.limit = limit
+        }
+
+        func start(
+            task: URLSessionDataTask,
+            continuation: CheckedContinuation<(Data, URLResponse), Error>
+        ) {
+            lock.lock()
+            self.continuation = continuation
+            lock.unlock()
+            task.resume()
+        }
+
+        private func finish(with result: Result<(Data, URLResponse), Error>) {
+            lock.lock()
+            let pending = continuation
+            continuation = nil
+            lock.unlock()
+            pending?.resume(with: result)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest
+        ) async -> URLRequest? {
+            guard let next = request.url,
+                  let original = task.originalRequest?.url,
+                  let originalHost = original.host,
+                  RedirectPolicy.allows(
+                    originalHost: originalHost,
+                    originalScheme: original.scheme,
+                    next: next
+                  )
+            else {
+                return nil
+            }
+            return request
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            lock.lock()
+            self.response = response
+            lock.unlock()
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                completionHandler(.cancel)
+                finish(with: .success((Data(), response)))
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            lock.lock()
+            let remaining = limit - data.count
+            if remaining > 0 {
+                data.append(chunk.prefix(remaining))
+            }
+            let done = data.count >= limit
+            if done {
+                reachedLimit = true
+            }
+            let snapshot = data
+            let capturedResponse = response
+            lock.unlock()
+            if done {
+                dataTask.cancel()
+                if let capturedResponse {
+                    finish(with: .success((snapshot, capturedResponse)))
+                }
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            let snapshot = data
+            let capturedResponse = response
+            let capped = reachedLimit
+            lock.unlock()
+            if capped, let capturedResponse {
+                finish(with: .success((snapshot, capturedResponse)))
+                return
+            }
+            if let error {
+                finish(with: .failure(error))
+                return
+            }
+            if let capturedResponse {
+                finish(with: .success((snapshot, capturedResponse)))
+            } else {
+                finish(with: .failure(URLError(.badServerResponse)))
+            }
         }
     }
 }
@@ -447,8 +576,9 @@ enum FolderSearch {
         guard !pattern.isEmpty else {
             return FolderHit(text: String(localized: "The tool arguments need a pattern string."), isError: true)
         }
+        let matcher = GlobMatcher(pattern: pattern)
         let walk = walk(root: root)
-        let matched = walk.files.map(\.relative).filter { matches(relativePath: $0, pattern: pattern) }.sorted()
+        let matched = walk.files.map(\.relative).filter { matcher.matches(relativePath: $0) }.sorted()
         if matched.isEmpty {
             let text = walk.stopped
                 ? String(localized: "No files matched. No folder search past \(maxScan) files.")
@@ -471,10 +601,11 @@ enum FolderSearch {
             return FolderHit(text: String(localized: "The tool arguments need a query string."), isError: true)
         }
         let pattern = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matcher = pattern.isEmpty ? nil : GlobMatcher(pattern: pattern)
         let walk = walk(root: root)
         var hits: [String] = []
         for file in walk.files {
-            if !pattern.isEmpty, !matches(relativePath: file.relative, pattern: pattern) { continue }
+            if let matcher, !matcher.matches(relativePath: file.relative) { continue }
             guard let text = text(at: file.url) else { continue }
             for (index, line) in text.components(separatedBy: .newlines).enumerated() {
                 guard line.contains(query) else { continue }
@@ -609,16 +740,30 @@ enum FolderSearch {
         return String(full.dropFirst(prefix.count))
     }
 
-    private static func matches(relativePath: String, pattern: String) -> Bool {
-        if pattern == "*" || pattern == "**" || pattern == "**/*" { return true }
-        if !pattern.contains("/") {
-            return wholeMatch((relativePath as NSString).lastPathComponent, pattern: pattern)
-        }
-        return wholeMatch(relativePath, pattern: pattern)
-    }
+    private struct GlobMatcher {
+        let matchAll: Bool
+        let matchBasename: Bool
+        let regex: NSRegularExpression?
 
-    private static func wholeMatch(_ text: String, pattern: String) -> Bool {
-        text.range(of: anchoredRegex(pattern), options: .regularExpression) != nil
+        init(pattern: String) {
+            if pattern == "*" || pattern == "**" || pattern == "**/*" {
+                matchAll = true
+                matchBasename = false
+                regex = nil
+            } else {
+                matchAll = false
+                matchBasename = !pattern.contains("/")
+                regex = try? NSRegularExpression(pattern: FolderSearch.anchoredRegex(pattern))
+            }
+        }
+
+        func matches(relativePath: String) -> Bool {
+            if matchAll { return true }
+            guard let regex else { return false }
+            let target = matchBasename ? (relativePath as NSString).lastPathComponent : relativePath
+            let range = NSRange(target.startIndex..<target.endIndex, in: target)
+            return regex.firstMatch(in: target, options: [], range: range) != nil
+        }
     }
 
     private static func anchoredRegex(_ pattern: String) -> String {

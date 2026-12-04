@@ -150,15 +150,38 @@ final class HistoryStore {
     private let indexURL: URL
     private let screenshotsURL: URL
     private let maxEntries: Int
-    private(set) var entries: [HistoryEntry]
+    private let persistAsync: Bool
+    private let ioQueue = DispatchQueue(label: "com.duoi.axiom.history.io", qos: .utility)
+    @ObservationIgnored private var loaded = false
+    private var storedEntries: [HistoryEntry] = []
 
-    init(root: URL, fileManager: FileManager = .default, maxEntries: Int = 500) {
+    var entries: [HistoryEntry] {
+        ensureLoaded()
+        return storedEntries
+    }
+
+    init(
+        root: URL,
+        fileManager: FileManager = .default,
+        maxEntries: Int = 500,
+        persistAsync: Bool = false
+    ) {
         self.root = root
         self.fileManager = fileManager
         self.maxEntries = maxEntries
+        self.persistAsync = persistAsync
         self.indexURL = root.appendingPathComponent("history.json")
         self.screenshotsURL = root.appendingPathComponent("screenshots", isDirectory: true)
-        self.entries = Self.loadEntries(from: indexURL, fileManager: fileManager)
+    }
+
+    private func ensureLoaded() {
+        guard !loaded else { return }
+        loaded = true
+        storedEntries = Self.loadEntries(from: indexURL, fileManager: fileManager)
+    }
+
+    func flush() {
+        ioQueue.sync {}
     }
 
     static func defaultRoot(fileManager: FileManager = .default) -> URL {
@@ -186,19 +209,20 @@ final class HistoryStore {
         ) else {
             return nil
         }
+        ensureLoaded()
 
         try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
 
         let startedAt = session.startedAt ?? Date()
         let id = session.historyID
-            ?? entries.first(where: { $0.startedAt == startedAt })?.id
+            ?? storedEntries.first(where: { $0.startedAt == startedAt })?.id
             ?? UUID()
-        let existingIndex = entries.firstIndex { $0.id == id }
+        let existingIndex = storedEntries.firstIndex { $0.id == id }
         let shots = saveScreenshots ? HistoryPolicy.screenJPEGs(from: turns) : []
         let contextFilenames = HistoryPolicy.contextFilenames(from: turns)
         // Finishing and then dismissing records the same chat twice. Skip the second full rewrite.
         if let existingIndex {
-            let existing = entries[existingIndex]
+            let existing = storedEntries[existingIndex]
             if existing.turns.map(\.role) == turns.map(\.role.rawValue),
                existing.turns.map(\.text) == turns.map(\.text),
                existing.contextFilenames == contextFilenames,
@@ -208,27 +232,15 @@ final class HistoryStore {
             }
         }
 
-        removeScreenshots(for: id)
-
         var turnRecords = turns.map {
             HistoryTurnRecord(role: $0.role.rawValue, text: $0.text, screenshotNames: [])
         }
-        var wroteAnyScreenshot = false
-
+        var pendingWrites: [(name: String, data: Data)] = []
         if !shots.isEmpty {
-            try? fileManager.createDirectory(at: screenshotsURL, withIntermediateDirectories: true)
-            var shotOrdinal = 0
-            for item in shots {
+            for (shotOrdinal, item) in shots.enumerated() {
                 let name = "\(id.uuidString)-\(shotOrdinal).jpg"
-                let url = screenshotsURL.appendingPathComponent(name)
-                do {
-                    try item.data.write(to: url, options: .atomic)
-                    turnRecords[item.turnIndex].screenshotNames.append(name)
-                    wroteAnyScreenshot = true
-                    shotOrdinal += 1
-                } catch {
-                    continue
-                }
+                turnRecords[item.turnIndex].screenshotNames.append(name)
+                pendingWrites.append((name: name, data: item.data))
             }
         }
 
@@ -238,38 +250,77 @@ final class HistoryStore {
             savedAt: Date(),
             turns: turnRecords,
             contextFilenames: contextFilenames,
-            hasScreenshot: wroteAnyScreenshot
+            hasScreenshot: !pendingWrites.isEmpty
         )
         if let existingIndex {
-            entries.remove(at: existingIndex)
+            storedEntries.remove(at: existingIndex)
         }
-        entries.insert(entry, at: 0)
-        while entries.count > maxEntries {
-            removeScreenshots(for: entries.removeLast().id)
+        storedEntries.insert(entry, at: 0)
+        var evictedIDs: [UUID] = []
+        while storedEntries.count > maxEntries {
+            evictedIDs.append(storedEntries.removeLast().id)
         }
-        persistIndex()
+        let snapshot = storedEntries
+        let writes = pendingWrites
+        let evicted = evictedIDs
+        let rootURL = root
+        let indexFile = indexURL
+        let shotsDir = screenshotsURL
+        runIO {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
+            Self.removeScreenshots(for: id, screenshotsURL: shotsDir, fileManager: fm)
+            for evictedID in evicted {
+                Self.removeScreenshots(for: evictedID, screenshotsURL: shotsDir, fileManager: fm)
+            }
+            if !writes.isEmpty {
+                try? fm.createDirectory(at: shotsDir, withIntermediateDirectories: true)
+                for item in writes {
+                    let url = shotsDir.appendingPathComponent(item.name)
+                    try? item.data.write(to: url, options: .atomic)
+                }
+            }
+            Self.writeIndex(snapshot, to: indexFile, root: rootURL, fileManager: fm)
+        }
         return entry
     }
 
     func delete(id: UUID) {
-        entries.removeAll { $0.id == id }
-        removeScreenshots(for: id)
-        persistIndex()
+        ensureLoaded()
+        storedEntries.removeAll { $0.id == id }
+        let snapshot = storedEntries
+        let rootURL = root
+        let indexFile = indexURL
+        let shotsDir = screenshotsURL
+        runIO {
+            let fm = FileManager.default
+            Self.removeScreenshots(for: id, screenshotsURL: shotsDir, fileManager: fm)
+            Self.writeIndex(snapshot, to: indexFile, root: rootURL, fileManager: fm)
+        }
     }
 
     /// Turning screenshots off removes the ones already saved. The chats stay.
     func removeAllScreenshots() {
-        try? fileManager.removeItem(at: screenshotsURL)
-        for index in entries.indices {
-            entries[index].hasScreenshot = false
-            for turn in entries[index].turns.indices {
-                entries[index].turns[turn].screenshotNames = []
+        ensureLoaded()
+        for index in storedEntries.indices {
+            storedEntries[index].hasScreenshot = false
+            for turn in storedEntries[index].turns.indices {
+                storedEntries[index].turns[turn].screenshotNames = []
             }
         }
-        persistIndex()
+        let snapshot = storedEntries
+        let rootURL = root
+        let indexFile = indexURL
+        let shotsDir = screenshotsURL
+        runIO {
+            let fm = FileManager.default
+            try? fm.removeItem(at: shotsDir)
+            Self.writeIndex(snapshot, to: indexFile, root: rootURL, fileManager: fm)
+        }
     }
 
     func loadScreenshot(for id: UUID) -> Data? {
+        flush()
         if let legacy = try? Data(contentsOf: screenshotURL(for: id)), !legacy.isEmpty {
             return legacy
         }
@@ -282,13 +333,19 @@ final class HistoryStore {
         return nil
     }
 
-    func loadScreenshot(named name: String, for id: UUID) -> Data? {
+    func screenshotFileURL(named name: String, for id: UUID) -> URL? {
+        flush()
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let base = (trimmed as NSString).lastPathComponent
         guard base.hasPrefix(id.uuidString) || base == "\(id.uuidString).jpg" else { return nil }
-        let url = screenshotsURL.appendingPathComponent(base)
-        guard fileManager.fileExists(atPath: url.path) else { return nil }
+        return screenshotsURL.appendingPathComponent(base)
+    }
+
+    func loadScreenshot(named name: String, for id: UUID) -> Data? {
+        guard let url = screenshotFileURL(named: name, for: id),
+              fileManager.fileExists(atPath: url.path)
+        else { return nil }
         return try? Data(contentsOf: url)
     }
 
@@ -297,11 +354,21 @@ final class HistoryStore {
     }
 
     func reload() {
-        entries = Self.loadEntries(from: indexURL, fileManager: fileManager)
+        flush()
+        loaded = true
+        storedEntries = Self.loadEntries(from: indexURL, fileManager: fileManager)
     }
 
-    private func removeScreenshots(for id: UUID) {
-        try? fileManager.removeItem(at: screenshotURL(for: id))
+    private func runIO(_ work: @escaping @Sendable () -> Void) {
+        if persistAsync {
+            ioQueue.async(execute: work)
+        } else {
+            ioQueue.sync(execute: work)
+        }
+    }
+
+    private static func removeScreenshots(for id: UUID, screenshotsURL: URL, fileManager: FileManager) {
+        try? fileManager.removeItem(at: screenshotsURL.appendingPathComponent("\(id.uuidString).jpg"))
         guard let items = try? fileManager.contentsOfDirectory(
             at: screenshotsURL,
             includingPropertiesForKeys: nil
@@ -314,7 +381,7 @@ final class HistoryStore {
         }
     }
 
-    private func persistIndex() {
+    private static func writeIndex(_ entries: [HistoryEntry], to indexURL: URL, root: URL, fileManager: FileManager) {
         try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

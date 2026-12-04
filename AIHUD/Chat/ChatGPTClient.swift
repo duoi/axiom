@@ -2,11 +2,13 @@ import Foundation
 
 enum ResponsesParser {
     static func parse(line: String) -> SSEParser.Event {
-        let object: [String: Any]
         switch SSEParser.line(line) {
         case .event(let event): return event
-        case .object(let parsed): object = parsed
+        case .object(let parsed): return parse(object: parsed)
         }
+    }
+
+    static func parse(object: [String: Any]) -> SSEParser.Event {
         let type = object["type"] as? String
         if type == "response.completed" || type == "response.incomplete" || type == "response.failed" {
             if type == "response.failed" {
@@ -33,17 +35,25 @@ struct ChatGPTClient: Sendable {
     let session: URLSession
 
     func stream(_ request: ChatRequest) -> AsyncThrowingStream<ChatStreamEvent, Error> {
-        SSEStream.run(session: session, wire: .responses, parse: ResponsesParser.parse(line:)) {
-            let credential = try await ChatGPTAuth.freshCredential(request.apiKey)
+        SSEStream.run(
+            session: session,
+            wire: .responses,
+            parseObject: ResponsesParser.parse(object:)
+        ) {
+            let accessToken: String
+            if let parsed = ChatGPTAuth.parse(request.apiKey),
+               !parsed.access.isEmpty,
+               parsed.expiresDate > Date()
+            {
+                accessToken = parsed.access
+            } else {
+                accessToken = try await ChatGPTAuth.freshCredential(request.apiKey).access
+            }
             var urlRequest = URLRequest(url: request.url)
             urlRequest.httpMethod = "POST"
             urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
             urlRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            ChatGPTAuth.applyCodexHeaders(
-                &urlRequest,
-                accessToken: credential.access,
-                accountId: credential.accountId
-            )
+            ChatGPTAuth.applyHeaders(&urlRequest, accessToken: accessToken)
             urlRequest.httpBody = try JSONEncoder().encode(ResponsesBody(request: request))
             return urlRequest
         }

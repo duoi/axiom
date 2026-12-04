@@ -846,3 +846,101 @@ private func click(_ hud: HUDController, at view: NSView, x: CGFloat) async thro
     // Each chunk used to snap the reply back to its first line.
     #expect(abs(reply.contentView.bounds.origin.y - bottom) < 2)
 }
+
+@Test @MainActor func cancelPourClearsActiveGrowthHandoff() {
+    guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+    let chrome = HUDChromeWrapper(frame: NSRect(x: 0, y: 0, width: HUDMetrics.cardWidth, height: HUDMetrics.minCardHeight))
+    chrome.usesSplit = true
+    let plate = CardGlassView(frame: NSRect(x: 0, y: 56, width: HUDMetrics.cardWidth, height: HUDMetrics.rowHeight))
+    let pill = SolidPillView(frame: NSRect(x: 0, y: 0, width: 80, height: HUDSplitChromeLayout.pillHeight))
+    chrome.plate = plate
+    chrome.splitLeading = [pill]
+    chrome.embedPlateAndLip()
+    chrome.addSubview(pill)
+    chrome.beginPour(opening: true)
+    chrome.needsLayout = true
+    chrome.layoutSubtreeIfNeeded()
+    #expect(chrome.isPouring)
+    #expect(plate.frame.width < HUDMetrics.cardWidth - 1)
+    chrome.handoffPourToGrowth()
+    #expect(!chrome.isPouring)
+    chrome.cancelPour()
+    chrome.needsLayout = true
+    chrome.layoutSubtreeIfNeeded()
+    // After cancelPour, the plate must sit at the settled rest frame, not a scaled handoff frame.
+    #expect(abs(plate.frame.width - HUDMetrics.cardWidth) < 0.5)
+    #expect(!plate.holdsSettledHost)
+}
+
+@Test func captureArmStateAdvancesThroughExplicitEnum() {
+    let armed = HUDCaptureCycle.advance(state: .disarmed, target: .screen)
+    #expect(armed.state == .armed(switchedTarget: false))
+    #expect(armed.target == .screen)
+
+    let switched = HUDCaptureCycle.advance(state: armed.state, target: armed.target)
+    #expect(switched.state == .armed(switchedTarget: true))
+    #expect(switched.target == .window)
+
+    let disarmed = HUDCaptureCycle.advance(state: switched.state, target: switched.target)
+    #expect(disarmed.state == .disarmed)
+    #expect(disarmed.target == .window)
+}
+
+@Test @MainActor func voicePollingDoesNotRunWhileIdle() {
+    let suiteName = "axiom-voice-poll-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defaults.removePersistentDomain(forName: suiteName)
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let store = EndpointStore(
+        defaults: defaults,
+        secrets: SecretStore(read: { _ in nil }, write: { _, _ in }, delete: { _ in }),
+        historyRoot: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    )
+    let hud = HUDController(store: store)
+    defer { hud.shutdown() }
+    #expect(hud.voicePoll == nil)
+}
+
+@Test @MainActor func closingSettingsAndTranscriptWindowsReleasesThem() {
+    let store = EndpointStore.isolated()
+    let hud = HUDController(store: store)
+    defer { hud.shutdown() }
+    let settings = hud.makeSettingsWindow()
+    hud.settingsWindow = settings
+    hud.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: settings))
+    #expect(hud.settingsWindow == nil)
+
+    let transcript = hud.makeTranscriptWindow()
+    hud.transcriptWindow = transcript
+    DebugTranscriptStore.shared.append("sample line\n")
+    hud.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: transcript))
+    #expect(hud.transcriptWindow == nil)
+    #expect(DebugTranscriptStore.shared.text.isEmpty)
+}
+
+@Test @MainActor func submitIgnoresDoubleTriggerWhileScreenCaptureIsPendingAndDismissCancelsIt() {
+    let suiteName = "axiom-capture-race-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defaults.removePersistentDomain(forName: suiteName)
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let store = EndpointStore(
+        defaults: defaults,
+        secrets: SecretStore(read: { _ in nil }, write: { _, _ in }, delete: { _ in }),
+        historyRoot: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    )
+    let model = HUDModel(store: store)
+    model.setDraft("What is on my screen?")
+    model.captureArmed = true
+    var captureCalls = 0
+    model.onCaptureScreen = { captureCalls += 1 }
+    model.submit()
+    model.submit()
+    #expect(captureCalls == 1)
+
+    // Dismissing while capture is pending cancels it so a subsequent armed submit works again.
+    _ = model.dismiss(clickOutside: false)
+    model.setDraft("Second question")
+    model.captureArmed = true
+    model.submit()
+    #expect(captureCalls == 2)
+}

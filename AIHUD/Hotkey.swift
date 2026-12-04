@@ -15,7 +15,38 @@ extension KeyboardShortcuts.Name {
 }
 
 enum CardShortcutBindings {
+    private final class Cache: @unchecked Sendable {
+        let lock = NSLock()
+        var bindings: [HUDShortcut: [BoundShortcut]]?
+        var observer: NSObjectProtocol?
+
+        init() {
+            observer = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.invalidate()
+            }
+        }
+
+        func invalidate() {
+            lock.lock()
+            bindings = nil
+            lock.unlock()
+        }
+    }
+
+    private static let cache = Cache()
+
     static func current() -> [HUDShortcut: [BoundShortcut]] {
+        cache.lock.lock()
+        if let existing = cache.bindings {
+            cache.lock.unlock()
+            return existing
+        }
+        cache.lock.unlock()
+
         var map: [HUDShortcut: [BoundShortcut]] = [:]
         func add(_ kind: HUDShortcut, _ name: KeyboardShortcuts.Name) {
             guard let shortcut = KeyboardShortcuts.Shortcut(name: name),
@@ -32,6 +63,10 @@ enum CardShortcutBindings {
         add(.addContext, .addContext)
         add(.toggleIncognito, .toggleIncognito)
         add(.toggleDictation, .toggleDictation)
+
+        cache.lock.lock()
+        cache.bindings = map
+        cache.lock.unlock()
         return map
     }
 

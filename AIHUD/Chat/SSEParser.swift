@@ -39,11 +39,13 @@ enum SSEParser {
     }
 
     static func parse(line: String) -> Event {
-        let object: [String: Any]
         switch Self.line(line) {
         case .event(let event): return event
-        case .object(let parsed): object = parsed
+        case .object(let parsed): return parse(object: parsed)
         }
+    }
+
+    static func parse(object: [String: Any]) -> Event {
         guard let choices = object["choices"] as? [[String: Any]],
               let delta = choices.first?["delta"] as? [String: Any],
               let content = delta["content"] as? String,
@@ -83,7 +85,7 @@ enum SSEStream {
     static func run(
         session: URLSession,
         wire: ToolCallAssembler.Wire,
-        parse: @escaping @Sendable (String) -> SSEParser.Event,
+        parseObject: @escaping @Sendable ([String: Any]) -> SSEParser.Event,
         request makeRequest: @escaping @Sendable () async throws -> URLRequest
     ) -> AsyncThrowingStream<ChatStreamEvent, Error> {
         AsyncThrowingStream { continuation in
@@ -104,41 +106,54 @@ enum SSEStream {
                         return
                     }
                     if http.statusCode != 200 {
-                        var data = Data()
-                        for try await byte in bytes {
-                            data.append(byte)
-                            if data.count > 64 * 1024 { break }
+                        var bodyText = ""
+                        for try await line in bytes.lines {
+                            if !bodyText.isEmpty { bodyText.append("\n") }
+                            bodyText.append(line)
+                            if bodyText.utf8.count >= 64 * 1024 { break }
                         }
+                        let data = Data(bodyText.utf8.prefix(64 * 1024))
                         DebugHTTPTranscript.recordErrorBody(data)
                         fail(SSEParser.errorMessage(from: data) ?? String(localized: "The request failed (\(http.statusCode))."))
                         return
                     }
 
-                    var sawDone = false
-                    var sawToken = false
-                    var lines: [String] = []
+                    enum StreamProgress {
+                        case empty
+                        case streamingTokens
+                        case completed
+                    }
+                    var progress: StreamProgress = .empty
+                    var accumulator = ToolCallAssembler.Accumulator(wire: wire, collectText: false)
                     lineLoop: for try await line in bytes.lines {
                         try Task.checkCancellation()
                         DebugHTTPTranscript.recordLine(line)
-                        lines.append(line)
-                        switch parse(line) {
+                        let event: SSEParser.Event
+                        switch SSEParser.line(line) {
+                        case .event(let parsed):
+                            event = parsed
+                        case .object(let object):
+                            accumulator.absorb(object)
+                            event = parseObject(object)
+                        }
+                        switch event {
                         case .skip:
                             continue
                         case .token(let token):
-                            sawToken = true
+                            progress = .streamingTokens
                             continuation.yield(.token(token))
                         case .done:
-                            sawDone = true
+                            progress = .completed
                             break lineLoop
                         case .failure(let message):
                             fail(message)
                             return
                         }
                     }
-                    let trailing = ToolCallAssembler.trailingEvents(wire: wire, lines: lines)
+                    let trailing = accumulator.trailingEvents()
                     let hasToolCall = trailing.contains { if case .toolCalls = $0 { true } else { false } }
                     // A stream with no done, no text, and no tool call was cut off.
-                    if !sawDone, !sawToken, !hasToolCall {
+                    if progress == .empty, !hasToolCall {
                         fail(String(localized: "The response ended early."))
                         return
                     }

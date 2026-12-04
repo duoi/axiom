@@ -9,20 +9,31 @@ final class HUDController: NSObject, NSWindowDelegate {
 
     private var hosting: ClickThroughHosting<HUDView>?
     private var promptAnchor: PromptAnchorView?
-    /// Offscreen. The on-screen host must never be resized to the 10_000pt measure.
-    private var measurementHost: ClickThroughHosting<HUDView>?
     private var glass: NSGlassEffectView?
     private var glassContainer: NSGlassEffectContainerView?
     private var solid: SolidCardView?
     private(set) var pillViews: [HUDPillID: NSView] = [:]
-    private var mountedNewUI = false
+    private struct MountedChrome: Equatable {
+        enum Layout: Equatable { case plate, split }
+        enum Surface: Equatable { case glass, solid }
+        var layout: Layout
+        var surface: Surface
+    }
+
+    private enum LipDisplayState {
+        case hidden
+        case visible
+        case retracting
+
+        var showsLip: Bool { self != .hidden }
+    }
+
+    private var mountedChrome: MountedChrome?
     var chrome: HUDChromeWrapper?
     private var lip: ErrorLipBand?
     private var settledCardHeight: CGFloat = HUDMetrics.minCardHeight
     private var layoutCard: CGFloat = HUDMetrics.minCardHeight
-    private var layoutHasLip = false
-    /// Keeps the lip on screen for the shrink that follows a dismiss, so it slides back under the plate.
-    private var retractingLip = false
+    private var lipState: LipDisplayState = .hidden
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var menuBegin: NSObjectProtocol?
@@ -32,14 +43,11 @@ final class HUDController: NSObject, NSWindowDelegate {
     var settingsWindow: NSWindow?
     var debugWindow: NSWindow?
     var transcriptWindow: NSWindow?
-    private var reduceTransparency = false
     var capture: VoiceCapture?
-    var lastWake: Date?
-    var dictationBase = ""
-    var openedFromWake = false
-    var openedAt: Date?
-    var silentSince: Date?
+    var voiceState: VoiceSessionState = .off
+    var voiceTask: Task<Void, Never>?
     var voicePoll: Task<Void, Never>?
+    private var captureTask: Task<Void, Never>?
 
     init(store: EndpointStore) {
         self.store = store
@@ -48,12 +56,16 @@ final class HUDController: NSObject, NSWindowDelegate {
         model.onOpenSettings = { [weak self] in self?.openSettings() }
         model.onAddContext = { [weak self] in self?.addContext() }
         model.onCaptureScreen = { [weak self] in self?.captureForSend() }
+        model.onCancelCapture = { [weak self] in
+            self?.captureTask?.cancel()
+            self?.captureTask = nil
+        }
         model.onLayout = { [weak self] in
             guard let self else { return }
             self.syncFrame(animated: self.panel.isVisible && !self.panel.isFadingOut)
         }
-        panel.onFrameStep = { [weak self] in
-            self?.layoutChrome()
+        panel.onFrameStep = { [weak self] frameMoved in
+            self?.layoutChrome(frameMoved: frameMoved)
         }
         model.onToggleDictation = { [weak self] in self?.toggleDictation() }
         model.onSetWake = { [weak self] on in self?.setWake(on) }
@@ -86,7 +98,6 @@ final class HUDController: NSObject, NSWindowDelegate {
         panel.delegate = self
         installChrome()
         installMonitors()
-        startVoicePolling()
     }
 
     func toggle() {
@@ -108,8 +119,15 @@ final class HUDController: NSObject, NSWindowDelegate {
         }
         if !panel.isVisible {
             rebuildChromeIfNeeded()
+            let answerLines = model.wrappedDisplayAnswerLines
+            let showsReply = HistoryChromePolicy.showsReplyRegion(
+                answer: model.session.displayAnswer,
+                phase: model.session.phase,
+                historyExpanded: model.historyExpanded,
+                toolLine: model.toolLine
+            )
             let card = HUDLayout.settledHeight(
-                proposed: measuredHeight(),
+                proposed: measuredMetrics(answerLines: answerLines, showsReply: showsReply).fitted,
                 previous: settledCardHeight,
                 lineCount: model.promptLineCount,
                 multiline: model.displayedMultiline,
@@ -139,17 +157,23 @@ final class HUDController: NSObject, NSWindowDelegate {
     }
 
     func shutdown() {
+        captureTask?.cancel()
+        captureTask = nil
+        voiceTask?.cancel()
+        voiceTask = nil
         voicePoll?.cancel()
         voicePoll = nil
         capture?.stop()
         capture = nil
+        voiceState = .off
         model.persistHistoryIfNeeded()
+        store.historyStore.flush()
         model.cancelForQuit()
     }
 
     func startVoiceIfNeeded() {
         guard store.wakeOnAxiom, !model.debugDriven else { return }
-        Task { await startWakeCapture(prompt: false) }
+        startVoiceTask { await $0.startWakeCapture(prompt: false) }
     }
 
     func userDismiss(clickOutside: Bool) {
@@ -165,13 +189,21 @@ final class HUDController: NSObject, NSWindowDelegate {
         }
     }
 
+    private func desiredChrome() -> MountedChrome {
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let surface: MountedChrome.Surface = HUDMaterial.usesSolidCard(reduceTransparency: reduceTransparency) ? .solid : .glass
+        let layout: MountedChrome.Layout = store.usesNewUI ? .split : .plate
+        return MountedChrome(layout: layout, surface: surface)
+    }
+
     private func installChrome() {
-        reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let host = ClickThroughHosting(rootView: HUDView(model: model, store: store))
         host.safeAreaRegions = []
         host.setContentHuggingPriority(.required, for: .vertical)
         hosting = host
-        mount(host)
+        let desired = desiredChrome()
+        mount(host, chromeSpec: desired)
+        mountedChrome = desired
         accessibilityObserver = NotificationCenter.default.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: NSWorkspace.shared,
@@ -184,20 +216,17 @@ final class HUDController: NSObject, NSWindowDelegate {
     }
 
     private func rebuildChromeIfNeeded(force: Bool = false) {
-        let next = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        if !force && next == reduceTransparency && panel.contentView != nil { return }
-        reduceTransparency = next
+        let desired = desiredChrome()
+        if !force && mountedChrome == desired && panel.contentView != nil { return }
         applyAppearance()
     }
 
     private func applyAppearance() {
         guard let hosting else { return }
-        let wantSolid = HUDMaterial.usesSolidCard(reduceTransparency: reduceTransparency)
-        // Both mounts make the chrome the content view, so ask which plate it holds.
-        let showingSolid = solid != nil && chrome?.plate === solid
-        if panel.contentView == nil || wantSolid != showingSolid || mountedNewUI != store.usesNewUI {
-            mount(hosting)
-            mountedNewUI = store.usesNewUI
+        let desired = desiredChrome()
+        if panel.contentView == nil || mountedChrome != desired {
+            mount(hosting, chromeSpec: desired)
+            mountedChrome = desired
             syncFrame(animated: false)
             // The region swap builds a new prompt editor. Settle it now so focus reaches the live one.
             hosting.layoutSubtreeIfNeeded()
@@ -208,8 +237,8 @@ final class HUDController: NSObject, NSWindowDelegate {
             }
             return
         }
-        if !wantSolid {
-            if store.usesNewUI {
+        if desired.surface == .glass {
+            if desired.layout == .split {
                 if let glass {
                     (glass as? CardGlassView)?.masksAncestors = false
                     applyGlass(
@@ -265,7 +294,7 @@ final class HUDController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func mount(_ hosting: NSView) {
+    private func mount(_ hosting: NSView, chromeSpec: MountedChrome) {
         let anchor = promptAnchor ?? PromptAnchorView(host: hosting)
         promptAnchor = anchor
         // Setting the same contentView again is a no-op, so the glass would stay empty after a remount.
@@ -275,19 +304,15 @@ final class HUDController: NSObject, NSWindowDelegate {
             frame: NSRect(x: 0, y: 0, width: HUDMetrics.cardWidth, height: HUDMetrics.minCardHeight)
         )
         self.chrome = chrome
-        let lip = self.lip ?? ErrorLipBand(frame: NSRect(x: 0, y: 0, width: HUDMetrics.cardWidth, height: HUDLayout.lipHeight))
-        self.lip = lip
-        if store.usesNewUI {
-            mountSplit(anchor: anchor, hosting: hosting, chrome: chrome, lip: lip)
-            mountedNewUI = true
+        if chromeSpec.layout == .split {
+            mountSplit(anchor: anchor, hosting: hosting, chrome: chrome, lip: lip, surface: chromeSpec.surface)
             return
         }
-        mountedNewUI = false
         removeSplitPills()
         panel.chromeMargin = NSEdgeInsetsZero
         chrome.margin = NSEdgeInsetsZero
         self.hosting?.rootView = HUDView(model: model, store: store, region: .plate)
-        if HUDMaterial.usesSolidCard(reduceTransparency: reduceTransparency) {
+        if chromeSpec.surface == .solid {
             let card = solid ?? SolidCardView(frame: NSRect(x: 0, y: 0, width: HUDMetrics.cardWidth, height: HUDMetrics.minCardHeight))
             solid = card
             card.embed(anchor)
@@ -330,15 +355,15 @@ final class HUDController: NSObject, NSWindowDelegate {
         anchor: PromptAnchorView,
         hosting: NSView,
         chrome: HUDChromeWrapper,
-        lip: ErrorLipBand
+        lip: ErrorLipBand?,
+        surface: MountedChrome.Surface
     ) {
         self.hosting?.rootView = HUDView(model: model, store: store, region: .capsule)
         removeSplitPills()
         chrome.usesSplit = true
         panel.chromeMargin = HUDSplitChromeLayout.windowMargin
         chrome.margin = HUDSplitChromeLayout.windowMargin
-        let wantSolid = HUDMaterial.usesSolidCard(reduceTransparency: reduceTransparency)
-        if wantSolid {
+        if surface == .solid {
             let card = solid ?? SolidCardView(frame: NSRect(x: 0, y: 0, width: HUDMetrics.cardWidth, height: HUDMetrics.rowHeight))
             solid = card
             card.embed(anchor)
@@ -390,7 +415,7 @@ final class HUDController: NSObject, NSWindowDelegate {
         let columns = HUDPillID.columns(
             showsPreset: store.showsPresetControl
         )
-        let wantSolid = HUDMaterial.usesSolidCard(reduceTransparency: reduceTransparency)
+        let wantSolid = (mountedChrome ?? desiredChrome()).surface == .solid
         let live = columns.leading + columns.trailing
         let removed = pillViews.keys.filter { !live.contains($0) }
         for id in removed {
@@ -402,7 +427,7 @@ final class HUDController: NSObject, NSWindowDelegate {
         func holder(for id: HUDPillID) -> NSView {
             if let existing = pillViews[id] { return existing }
             let host = ClickThroughHosting(
-                rootView: HUDView(model: model, store: store, region: .pill(id))
+                rootView: HUDPillView(id: id, model: model, store: store)
             )
             host.safeAreaRegions = []
             let view: NSView
@@ -424,6 +449,7 @@ final class HUDController: NSObject, NSWindowDelegate {
         let inserted = live.contains { pillViews[$0] == nil }
         chrome.splitLeading = columns.leading.map(holder)
         chrome.splitTrailing = columns.trailing.map(holder)
+        chrome.invalidatePillWidths()
         if existed, !removed.isEmpty || inserted, !chrome.isPouring {
             chrome.beginPillSlide()
             panel.beginChromeTick()
@@ -452,69 +478,94 @@ final class HUDController: NSObject, NSWindowDelegate {
         hosting.layer?.masksToBounds = true
     }
 
-    private func measuredHeight() -> CGFloat {
-        guard let hosting else { return HUDLayout.cardHeight() }
-        let region: HUDChromeRegion = store.usesNewUI ? .capsule : .plate
-        let probe = HUDView(model: model, store: store, measuresOnly: true, region: region)
-        let measurer = measurementHost ?? ClickThroughHosting(rootView: probe)
-        measurementHost = measurer
-        measurer.safeAreaRegions = []
-        measurer.rootView = probe
-        measurer.setFrameSize(HUDLayout.hostingFitSize)
-        measurer.invalidateIntrinsicContentSize()
-        measurer.layoutSubtreeIfNeeded()
-        let fitted = measurer.fittingSize.height
-        let chromeHeight = estimatedChromeHeight(fitted: fitted)
-        let baseCap = HUDLayout.cappedCardHeight(proposed: fitted, chromeHeight: chromeHeight)
-        let showsReply = HistoryChromePolicy.showsReplyRegion(
-            answer: model.session.displayAnswer,
-            phase: model.session.phase,
-            historyExpanded: model.historyExpanded,
-            toolLine: model.toolLine
-        )
+    private static let chipRowHeight: CGFloat = ceil(PromptLayout.lineHeight(for: .systemFont(ofSize: 12))) + 14
+
+    /// Deterministic card height computed directly from layout constants and cached line counts,
+    /// avoiding an offscreen NSHostingView probe.
+    private func measuredMetrics(answerLines: Int, showsReply: Bool) -> (fitted: CGFloat, chromeHeight: CGFloat) {
+        guard hosting != nil else { return (HUDLayout.cardHeight(), HUDLayout.cardHeight()) }
+        let promptHeight: CGFloat = model.displayedMultiline
+            ? PromptLayout.rowHeight(visibleLines: model.promptLineCount, font: PromptLayout.font())
+            : HUDMetrics.rowHeight
+        let chipsHeight: CGFloat = model.session.chips.isEmpty ? 0 : Self.chipRowHeight
+        let floor = store.usesNewUI ? HUDMetrics.rowHeight : HUDMetrics.minCardHeight
+        let chromeHeight: CGFloat
+        if store.usesNewUI {
+            chromeHeight = max(floor, promptHeight + chipsHeight + (showsReply ? 0.5 : 0))
+        } else {
+            chromeHeight = max(floor, promptHeight + chipsHeight + 0.5 + HUDMetrics.rowHeight + HUDLayout.cardBottomSlack)
+        }
+
+        let showsToolStatus = (model.toolLine.map { !$0.isEmpty } ?? false) || model.hasPendingOpen
+        var toolExtra: CGFloat = 0
+        if showsToolStatus {
+            if let line = model.toolLine, !line.isEmpty {
+                let width = HUDLayout.rowWidth - HUDMetrics.controlSize
+                let rect = (line as NSString).boundingRect(
+                    with: NSSize(width: max(width, 40), height: 200),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: [.font: NSFont.preferredFont(forTextStyle: .callout)]
+                )
+                toolExtra += ceil(rect.height)
+            }
+            if model.hasPendingOpen {
+                if toolExtra > 0 { toolExtra += 8 }
+                toolExtra += 24
+            }
+        }
+
+        let replyHeight: CGFloat
+        if !showsReply {
+            replyHeight = 0
+        } else if model.historyExpanded {
+            replyHeight = HUDLayout.replyBodyHeight(lines: HUDLayout.replyMaxLines) + HUDLayout.replyScrollVerticalPadding
+        } else if model.session.phase == .waiting, model.session.displayAnswer.isEmpty, !showsToolStatus {
+            replyHeight = 0
+        } else if answerLines > HUDLayout.replyMaxLines {
+            replyHeight = HUDLayout.replyBodyHeight(lines: answerLines)
+                + HUDLayout.replyScrollVerticalPadding
+                + (showsToolStatus ? 6 + toolExtra + 12 : 0)
+        } else {
+            let textHeight = model.session.displayAnswer.isEmpty ? 0 : HUDLayout.replyBodyHeight(lines: answerLines)
+            let gap: CGFloat = (!model.session.displayAnswer.isEmpty && showsToolStatus) ? 6 : 0
+            replyHeight = textHeight + gap + toolExtra + HUDLayout.replyScrollVerticalPadding
+        }
+
+        let rawFitted = chromeHeight + replyHeight
+        let baseCap = HUDLayout.cappedCardHeight(proposed: rawFitted, chromeHeight: chromeHeight)
         let paddedCap = showsReply
             ? baseCap + HUDLayout.replyScrollVerticalPadding
             : baseCap
+        let resolvedFitted: CGFloat
         if store.usesNewUI {
-            let floor = HUDMetrics.rowHeight
-            return min(max(floor, fitted), max(floor, paddedCap))
+            resolvedFitted = min(max(floor, rawFitted), max(floor, paddedCap))
+        } else {
+            let capped = min(max(HUDMetrics.minCardHeight, rawFitted), paddedCap)
+            resolvedFitted = HUDLayout.cardHeight(fittingHeight: capped)
         }
-        let capped = min(max(HUDMetrics.minCardHeight, fitted), paddedCap)
-        return HUDLayout.cardHeight(fittingHeight: capped)
+        return (resolvedFitted, chromeHeight)
     }
 
-    /// Prompt/toolbar/chips floor. Expanded history must not treat the unrolled thread as chrome.
-    private func estimatedChromeHeight(fitted: CGFloat) -> CGFloat {
-        let floor = store.usesNewUI ? HUDMetrics.rowHeight : HUDMetrics.minCardHeight
-        if model.historyExpanded {
-            var chromeHeight = floor
-            if model.displayedMultiline, model.promptLineCount > 1 {
-                let line = PromptLayout.promptLineHeight
-                chromeHeight += CGFloat(model.promptLineCount - 1) * line
-            }
-            if !model.session.chips.isEmpty {
-                chromeHeight += HUDMetrics.rowHeight / 2
-            }
-            return chromeHeight
-        }
-        let answerLines = HUDLayout.wrappedReplyLines(model.session.displayAnswer)
-        let visible = HUDLayout.replyVisibleLines(answerLines)
+    private func ensureLipMounted() -> ErrorLipBand {
+        if let existing = lip { return existing }
+        let created = ErrorLipBand(frame: NSRect(x: 0, y: 0, width: HUDMetrics.cardWidth, height: HUDLayout.lipHeight))
+        lip = created
+        chrome?.lip = created
+        chrome?.embedPlateAndLip()
+        return created
+    }
+
+    private func syncFrame(animated: Bool = false) {
+        let answerLines = model.wrappedDisplayAnswerLines
         let showsReply = HistoryChromePolicy.showsReplyRegion(
             answer: model.session.displayAnswer,
             phase: model.session.phase,
             historyExpanded: model.historyExpanded,
             toolLine: model.toolLine
         )
-        if showsReply, visible > 0 {
-            let region = HUDLayout.replyBodyHeight(lines: visible) + HUDLayout.replyScrollVerticalPadding
-            return max(floor, fitted - region)
-        }
-        return max(floor, fitted)
-    }
-
-    private func syncFrame(animated: Bool = false) {
-        let fitted = measuredHeight()
-        let chromeHeight = estimatedChromeHeight(fitted: fitted)
+        let metrics = measuredMetrics(answerLines: answerLines, showsReply: showsReply)
+        let fitted = metrics.fitted
+        let chromeHeight = metrics.chromeHeight
         let card = HUDLayout.settledHeight(
             proposed: fitted,
             previous: settledCardHeight,
@@ -530,7 +581,6 @@ final class HUDController: NSObject, NSWindowDelegate {
             settledCapsuleHeight: card,
             hasLip: hasLip
         )
-        let answerLines = HUDLayout.wrappedReplyLines(model.session.displayAnswer)
         let growthLines = HUDLayout.replyGrowthLines(
             answerLines: answerLines,
             historyExpanded: model.historyExpanded
@@ -542,19 +592,13 @@ final class HUDController: NSObject, NSWindowDelegate {
         if hasLip {
             growthChrome += HUDLayout.lipVisible
         }
-        let showsReply = HistoryChromePolicy.showsReplyRegion(
-            answer: model.session.displayAnswer,
-            phase: model.session.phase,
-            historyExpanded: model.historyExpanded,
-            toolLine: model.toolLine
-        )
         if showsReply {
             growthChrome += HUDLayout.replyScrollVerticalPadding
         }
         if hasLip {
-            retractingLip = false
-        } else if layoutHasLip {
-            retractingLip = true
+            lipState = .visible
+        } else if lipState == .visible {
+            lipState = .retracting
         }
         if store.usesNewUI, animated, chrome?.isPouring == true, abs((chrome?.splitCapsuleHeight ?? card) - card) > 0.5 {
             chrome?.handoffPourToGrowth()
@@ -568,10 +612,13 @@ final class HUDController: NSObject, NSWindowDelegate {
             animated: animated
         )
         layoutCard = card
-        layoutHasLip = hasLip
+        if store.usesNewUI {
+            syncSplitPills()
+            refreshPressHighlights()
+        }
         layoutChrome()
         if let message {
-            lip?.apply(
+            ensureLipMounted().apply(
                 message,
                 onTap: { [weak self] in self?.handleLipTap(message.action) },
                 onDismiss: { [weak self] in self?.model.dismissLip() }
@@ -581,15 +628,14 @@ final class HUDController: NSObject, NSWindowDelegate {
     }
 
     /// Plate tracks the live window rect. Content stays on the pinned edge while the frame eases.
-    private func layoutChrome() {
+    private func layoutChrome(frameMoved: Bool = false) {
         let card = layoutCard
-        let hasLip = layoutHasLip
         // Views fill the window, margin included. Card heights below stay in card space.
         let windowBounds = NSRect(origin: .zero, size: panel.frame.size)
-        if !panel.isAnimatingFrame {
-            retractingLip = false
+        if !panel.isAnimatingFrame, lipState == .retracting {
+            lipState = .hidden
         }
-        let showLip = hasLip || retractingLip
+        let showLip = lipState.showsLip
         let reveal = HUDLayout.lipPlacement(
             windowHeight: panel.cardFrame.height,
             cardHeight: card,
@@ -599,17 +645,18 @@ final class HUDController: NSObject, NSWindowDelegate {
         chrome?.usesSplit = store.usesNewUI
         chrome?.hasLip = showLip
         if store.usesNewUI {
-            syncSplitPills()
-            chrome?.splitCapsuleHeight = panel.displayedCapsuleHeight(fallback: card)
-            refreshPressHighlights()
             let displayed = panel.displayedCapsuleHeight(fallback: card)
+            chrome?.splitCapsuleHeight = displayed
             let extra = max(0, model.promptLineCount - 1)
-            model.splitChipOpacity = model.session.chips.isEmpty
+            let nextOpacity: CGFloat = model.session.chips.isEmpty
                 ? 1
                 : HUDSplitChromeLayout.chipOpacity(
                     displayedCapsule: displayed,
                     promptBlock: HUDSplitChromeLayout.promptBlock(extraLines: extra)
                 )
+            if abs(model.splitChipOpacity - nextOpacity) > 0.001 {
+                model.splitChipOpacity = nextOpacity
+            }
         } else if panel.isAnimatingFrame {
             chrome?.cardHeight = max(card, panel.cardFrame.height - reveal)
         } else {
@@ -622,7 +669,7 @@ final class HUDController: NSObject, NSWindowDelegate {
         chrome?.layoutSubtreeIfNeeded()
         promptAnchor?.needsLayout = true
         promptAnchor?.layoutSubtreeIfNeeded()
-        if panel.isAnimatingFrame {
+        if frameMoved || panel.isAnimatingFrame {
             refreshActiveGlow()
         }
     }
@@ -808,13 +855,16 @@ final class HUDController: NSObject, NSWindowDelegate {
     }
 
     private func captureForSend() {
+        captureTask?.cancel()
         let displayID = panel.screen.flatMap { screen -> CGDirectDisplayID? in
             screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
         }
         let windowID = CGWindowID(panel.windowNumber)
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let target = model.displayedCaptureTarget
-        Task { @MainActor in
+        captureTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.captureTask = nil }
             do {
                 let result = try await ScreenGrab.capture(
                     excluding: windowID,
@@ -822,20 +872,29 @@ final class HUDController: NSObject, NSWindowDelegate {
                     frontPID: frontPID,
                     target: target
                 )
-                let jpeg = ScreenImage.jpeg(from: result.image)
+                guard !Task.isCancelled, self.model.isCapturingScreen else { return }
+                let image = result.image
+                let jpeg = await Task.detached(priority: .userInitiated) {
+                    ScreenImage.jpeg(from: image)
+                }.value
+                guard !Task.isCancelled, self.model.isCapturingScreen else { return }
                 guard !jpeg.isEmpty else {
-                    model.reportScreenFailure(.failed)
+                    self.model.reportScreenFailure(.failed)
                     return
                 }
-                model.beginSend(
+                self.model.beginSend(
                     jpeg: jpeg,
                     name: target.title,
                     highlightFrame: result.highlightFrame
                 )
+            } catch is CancellationError {
+                return
             } catch let error as ScreenGrabError {
-                model.reportScreenFailure(error)
+                guard !Task.isCancelled, self.model.isCapturingScreen else { return }
+                self.model.reportScreenFailure(error)
             } catch {
-                model.reportScreenFailure(.failed)
+                guard !Task.isCancelled, self.model.isCapturingScreen else { return }
+                self.model.reportScreenFailure(.failed)
             }
         }
     }
@@ -853,27 +912,49 @@ final class HUDController: NSObject, NSWindowDelegate {
                 self?.model.focusField()
                 return
             }
-            for url in picker.urls {
-                self.ingest(url)
-            }
+            let urls = picker.urls
+            self.ingest(urls)
             self.model.focusField()
         }
     }
 
-    private func ingest(_ url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer {
-            if scoped { url.stopAccessingSecurityScopedResource() }
-        }
-        guard let data = try? Data(contentsOf: url) else {
-            model.reportAttachmentError(.unreadableImage)
-            return
-        }
-        switch AttachmentPolicy.prepare(data: data, filename: url.lastPathComponent, existingCount: model.session.chips.count) {
-        case .success(let chip):
-            model.addChip(chip)
-        case .failure(let error):
-            model.reportAttachmentError(error)
+    private func ingest(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let initialCount = model.session.chips.count
+        Task { @MainActor [weak self] in
+            let prepared: [Result<Chip, AttachmentError>] = await Task.detached(priority: .userInitiated) {
+                var results: [Result<Chip, AttachmentError>] = []
+                var count = initialCount
+                for url in urls {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                    }
+                    guard let data = try? Data(contentsOf: url) else {
+                        results.append(.failure(.unreadableImage))
+                        continue
+                    }
+                    let outcome = AttachmentPolicy.prepare(
+                        data: data,
+                        filename: url.lastPathComponent,
+                        existingCount: count
+                    )
+                    if case .success = outcome {
+                        count += 1
+                    }
+                    results.append(outcome)
+                }
+                return results
+            }.value
+            guard let self else { return }
+            for outcome in prepared {
+                switch outcome {
+                case .success(let chip):
+                    self.model.addChip(chip)
+                case .failure(let error):
+                    self.model.reportAttachmentError(error)
+                }
+            }
         }
     }
 

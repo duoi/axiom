@@ -6,8 +6,17 @@ enum ScreenImage {
     static let budget = 400_000
 
     static func jpeg(from image: CGImage) -> Data {
-        choose { edge, quality in
-            encode(image, maxEdge: edge, quality: quality)
+        var scaledByEdge: [Int: NSBitmapImageRep] = [:]
+        return choose { edge, quality in
+            let rep: NSBitmapImageRep
+            if let cached = scaledByEdge[edge] {
+                rep = cached
+            } else {
+                let created = NSBitmapImageRep(cgImage: scaled(image, maxEdge: edge))
+                scaledByEdge[edge] = created
+                rep = created
+            }
+            return rep.representation(using: .jpeg, properties: [.compressionFactor: quality]) ?? Data()
         }
     }
 

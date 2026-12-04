@@ -1,10 +1,12 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 struct HistoryDetailView: View {
     let entry: HistoryEntry
     let store: HistoryStore
     @Environment(\.dismiss) private var dismiss
+    @State private var loadedImages: [String: NSImage] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -39,8 +41,7 @@ struct HistoryDetailView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             ForEach(turn.screenshotNames, id: \.self) { name in
-                                if let data = store.loadScreenshot(named: name, for: entry.id),
-                                   let image = NSImage(data: data) {
+                                if let image = loadedImages[name] {
                                     Image(nsImage: image)
                                         .resizable()
                                         .scaledToFit()
@@ -56,5 +57,37 @@ struct HistoryDetailView: View {
             }
         }
         .frame(minWidth: 520, minHeight: 420)
+        .task(id: entry.id) {
+            let names = entry.turns.flatMap(\.screenshotNames)
+            guard !names.isEmpty else {
+                loadedImages = [:]
+                return
+            }
+            var urls: [(name: String, url: URL)] = []
+            for name in names {
+                if let url = store.screenshotFileURL(named: name, for: entry.id) {
+                    urls.append((name: name, url: url))
+                }
+            }
+            let decoded: [(String, CGImage)] = await Task.detached(priority: .userInitiated) {
+                var loaded: [(String, CGImage)] = []
+                for item in urls {
+                    guard !Task.isCancelled else { break }
+                    if let data = try? Data(contentsOf: item.url),
+                       let source = CGImageSourceCreateWithData(data as CFData, nil),
+                       let cg = CGImageSourceCreateImageAtIndex(source, 0, nil)
+                    {
+                        loaded.append((item.name, cg))
+                    }
+                }
+                return loaded
+            }.value
+            guard !Task.isCancelled else { return }
+            var map: [String: NSImage] = [:]
+            for (name, cg) in decoded {
+                map[name] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+            loadedImages = map
+        }
     }
 }

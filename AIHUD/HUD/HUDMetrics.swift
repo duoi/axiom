@@ -99,6 +99,7 @@ enum HUDLayout {
     }
 
     /// Lets the warning show under the plate without clipping or reshaping the plate's continuous corner.
+    @MainActor
     static func applyLipWindowMask(to view: NSView, revealed: CGFloat) {
         view.wantsLayer = true
         view.layer?.isOpaque = false
@@ -367,6 +368,52 @@ enum HUDLayout {
         return following && !userScrolling
     }
 
+    private nonisolated(unsafe) static let replyParagraphStyle: NSParagraphStyle = {
+        let paragraph = NSMutableParagraphStyle()
+        let line = replyLineHeight
+        paragraph.minimumLineHeight = line
+        paragraph.maximumLineHeight = line
+        paragraph.lineBreakMode = .byWordWrapping
+        return paragraph.copy() as! NSParagraphStyle
+    }()
+
+    private final class LineCounter: @unchecked Sendable {
+        static let shared = LineCounter()
+        private let lock = NSLock()
+        private let storage = NSTextStorage()
+        private let manager = NSLayoutManager()
+        private let container = NSTextContainer(size: NSSize(width: HUDLayout.replyTextWidth, height: .greatestFiniteMagnitude))
+
+        init() {
+            container.lineFragmentPadding = 0
+            container.widthTracksTextView = false
+            manager.addTextContainer(container)
+            storage.addLayoutManager(manager)
+        }
+
+        func count(in ns: NSAttributedString, width: CGFloat, limit: Int?) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+            storage.setAttributedString(ns)
+            manager.ensureLayout(for: container)
+            let glyphs = manager.numberOfGlyphs
+            guard glyphs > 0 else { return 0 }
+            var lines = 0
+            var index = 0
+            while index < glyphs {
+                var range = NSRange()
+                manager.lineFragmentRect(forGlyphAt: index, effectiveRange: &range)
+                lines += 1
+                if let limit, lines >= limit {
+                    return lines
+                }
+                index = NSMaxRange(range)
+            }
+            return lines
+        }
+    }
+
     static func wrappedReplyLines(_ text: String) -> Int {
         wrappedReplyLines(text, width: replyTextWidth, font: replyFont)
     }
@@ -375,38 +422,53 @@ enum HUDLayout {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, width > 1 else { return 0 }
         let ns = nsReplyText(text, font: font)
-        let storage = NSTextStorage(attributedString: ns)
-        let manager = NSLayoutManager()
-        let container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        container.widthTracksTextView = false
-        manager.addTextContainer(container)
-        storage.addLayoutManager(manager)
-        manager.ensureLayout(for: container)
-        let glyphs = manager.numberOfGlyphs
-        guard glyphs > 0 else { return 0 }
-        var lines = 0
-        var index = 0
-        while index < glyphs {
-            var range = NSRange()
-            manager.lineFragmentRect(forGlyphAt: index, effectiveRange: &range)
-            lines += 1
-            index = NSMaxRange(range)
-        }
-        return lines
+        return countWrappedLines(in: ns, width: width, limit: nil)
     }
 
     static func styledReply(_ text: String) -> AttributedString {
         AttributedString(nsReplyText(text, font: replyFont))
     }
 
+    /// Parses Markdown once and returns both the styled string and its wrapped line count (capped past scroll limit).
+    static func measuredReply(
+        _ text: String,
+        markdown: AttributedString? = nil,
+        knownOverCap: Bool = false
+    ) -> (styled: AttributedString, lines: Int) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return (AttributedString(), 0)
+        }
+        let ns = nsReplyText(markdown ?? ReplyMarkdown.attributed(text), font: replyFont)
+        if knownOverCap {
+            return (AttributedString(ns), replyMaxLines + 1)
+        }
+        let lines = countWrappedLines(in: ns, width: replyTextWidth, limit: replyMaxLines + 1)
+        return (AttributedString(ns), lines)
+    }
+
+    private static func countWrappedLines(in ns: NSAttributedString, width: CGFloat, limit: Int?) -> Int {
+        guard ns.length > 0, width > 1 else { return 0 }
+        return LineCounter.shared.count(in: ns, width: width, limit: limit)
+    }
+
     private static func nsReplyText(_ text: String, font: NSFont) -> NSAttributedString {
-        let markdown = NSMutableAttributedString(ReplyMarkdown.attributed(text))
-        let paragraph = NSMutableParagraphStyle()
-        let line = PromptLayout.lineHeight(for: font)
-        paragraph.minimumLineHeight = line
-        paragraph.maximumLineHeight = line
-        paragraph.lineBreakMode = .byWordWrapping
+        nsReplyText(ReplyMarkdown.attributed(text), font: font)
+    }
+
+    private static func nsReplyText(_ source: AttributedString, font: NSFont) -> NSAttributedString {
+        let markdown = NSMutableAttributedString(source)
+        let paragraph: NSParagraphStyle
+        if font == replyFont {
+            paragraph = replyParagraphStyle
+        } else {
+            let custom = NSMutableParagraphStyle()
+            let line = PromptLayout.lineHeight(for: font)
+            custom.minimumLineHeight = line
+            custom.maximumLineHeight = line
+            custom.lineBreakMode = .byWordWrapping
+            paragraph = custom
+        }
         let range = NSRange(location: 0, length: markdown.length)
         if range.length > 0 {
             markdown.addAttribute(.paragraphStyle, value: paragraph, range: range)
@@ -510,17 +572,17 @@ enum HUDErrorLip {
         ) else {
             return
         }
-        state.dismissed = true
         switch shown.source {
         case .failed:
+            state.dismissed = true
             state.phase = .composing
             state.errorMessage = nil
+        case .blocking:
+            state.dismissed = true
         case .screen:
             state.screenNotice = nil
         case .voice:
             state.voiceStatus = nil
-        case .blocking:
-            break
         }
     }
 

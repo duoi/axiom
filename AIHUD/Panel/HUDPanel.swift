@@ -109,20 +109,45 @@ enum HUDShortcuts {
     }
 }
 
+enum CaptureArmState: Equatable, Sendable {
+    case disarmed
+    case armed(switchedTarget: Bool)
+
+    var isArmed: Bool {
+        if case .armed = self { return true }
+        return false
+    }
+}
+
 enum HUDCaptureCycle {
     /// Control-S: arm the current target, switch Screen/Window, then disarm.
+    static func advance(
+        state: CaptureArmState,
+        target: CaptureTarget
+    ) -> (state: CaptureArmState, target: CaptureTarget) {
+        switch state {
+        case .disarmed:
+            return (.armed(switchedTarget: false), target)
+        case .armed(switchedTarget: false):
+            return (.armed(switchedTarget: true), target == .screen ? .window : .screen)
+        case .armed(switchedTarget: true):
+            return (.disarmed, target)
+        }
+    }
+
     static func advance(
         armed: Bool,
         target: CaptureTarget,
         toggledOption: Bool
     ) -> (armed: Bool, target: CaptureTarget, toggledOption: Bool) {
-        if !armed {
-            return (true, target, false)
+        let current: CaptureArmState = armed ? .armed(switchedTarget: toggledOption) : .disarmed
+        let next = advance(state: current, target: target)
+        switch next.state {
+        case .disarmed:
+            return (false, next.target, false)
+        case .armed(let switched):
+            return (true, next.target, switched)
         }
-        if !toggledOption {
-            return (true, target == .screen ? .window : .screen, true)
-        }
-        return (false, target, false)
     }
 }
 
@@ -299,8 +324,28 @@ enum HUDFrameMotion {
 final class HUDPanel: NSPanel {
     var onCancel: (() -> Void)?
     var menuTracking = false
-    private var didPlace = false
-    private var replyPinTopMaxY: CGFloat?
+    private enum PlacementState {
+        case unplaced
+        case placed(pinTopMaxY: CGFloat?)
+    }
+
+    private enum FadeState {
+        case idle
+        case revealing(token: Int)
+        case dismissing(token: Int)
+    }
+
+    private struct ChromeTick {
+        var start: TimeInterval
+        var duration: TimeInterval
+    }
+
+    private enum TickerState {
+        case idle
+        case running(timer: Timer, frameAnim: FrameAnim?, chromeTick: ChromeTick?)
+    }
+
+    private var placement: PlacementState = .unplaced
     private let cardWidth: CGFloat = HUDMetrics.cardWidth
     /// Transparent room around the card so the New UI open spring is not clipped.
     /// Card math stays in card space. Only the window frame carries the margin.
@@ -311,11 +356,14 @@ final class HUDPanel: NSPanel {
             setFrame(Self.window(around: card, margin: chromeMargin), display: false)
         }
     }
-    private var fadeToken = 0
-    private(set) var isFadingOut = false
-    var onFrameStep: (() -> Void)?
-    private var frameTimer: Timer?
-    private var frameAnim: FrameAnim?
+    private var nextFadeToken = 0
+    private var fadeState: FadeState = .idle
+    var isFadingOut: Bool {
+        if case .dismissing = fadeState { return true }
+        return false
+    }
+    var onFrameStep: ((Bool) -> Void)?
+    private var ticker: TickerState = .idle
 
     private struct FrameAnim {
         var from: NSRect
@@ -326,9 +374,17 @@ final class HUDPanel: NSPanel {
         var duration: TimeInterval
     }
 
-    private var chromeTick: (start: TimeInterval, duration: TimeInterval)?
+    private var activeFrameAnim: FrameAnim? {
+        if case .running(_, let anim, _) = ticker { return anim }
+        return nil
+    }
 
-    var isAnimatingFrame: Bool { frameAnim != nil }
+    private var activeChromeTick: ChromeTick? {
+        if case .running(_, _, let tick) = ticker { return tick }
+        return nil
+    }
+
+    var isAnimatingFrame: Bool { activeFrameAnim != nil }
 
     init() {
         super.init(
@@ -345,6 +401,7 @@ final class HUDPanel: NSPanel {
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         isMovable = false
+        isOneShot = true
         animationBehavior = .none
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
@@ -426,10 +483,9 @@ final class HUDPanel: NSPanel {
         let size = NSSize(width: cardWidth, height: max(HUDMetrics.minCardHeight, height))
         let origin = HUDLayout.launchOrigin(size: size, visibleFrame: visible)
         cancelFrameAnimation()
-        didPlace = false
-        replyPinTopMaxY = nil
+        placement = .unplaced
         setCardFrame(NSRect(origin: origin, size: size), display: true)
-        didPlace = true
+        placement = .placed(pinTopMaxY: nil)
         invalidateShadow()
     }
 
@@ -442,25 +498,32 @@ final class HUDPanel: NSPanel {
         animated: Bool
     ) {
         let current = presentedFrame()
-        if replyPinTopMaxY == nil {
-            replyPinTopMaxY = current.maxY
+        let pinTopMaxY: CGFloat
+        switch placement {
+        case .unplaced:
+            pinTopMaxY = current.maxY
+        case .placed(let existing):
+            pinTopMaxY = existing ?? current.maxY
+            if existing == nil {
+                placement = .placed(pinTopMaxY: pinTopMaxY)
+            }
         }
         let visible = screen?.visibleFrame
         var next = HUDLayout.frameForReplyGrowth(
             x: current.origin.x,
-            pinTopMaxY: replyPinTopMaxY ?? current.maxY,
+            pinTopMaxY: pinTopMaxY,
             height: height,
             replyLines: replyLines,
             chromeHeight: chromeHeight,
             visibleFrame: visible
         )
         let targetCap = targetCapsule ?? 0
-        if let anim = frameAnim,
+        if let anim = activeFrameAnim,
            HUDFrameMotion.matches(anim.to, next),
            abs(anim.toCapsule - targetCap) < 0.5 {
             return
         }
-        if !didPlace {
+        if case .unplaced = placement {
             next.origin = cardFrame.origin
             finishFrameAnimation(at: next)
             return
@@ -480,13 +543,13 @@ final class HUDPanel: NSPanel {
         }
         let now = Date().timeIntervalSinceReferenceDate
         let fromCap: CGFloat
-        if let anim = frameAnim {
+        if let anim = activeFrameAnim {
             let linear = min(1, (now - anim.start) / anim.duration)
             fromCap = HUDFrameMotion.scalar(from: anim.fromCapsule, to: anim.toCapsule, linearProgress: linear)
         } else {
             fromCap = shownCapsule ?? targetCap
         }
-        frameAnim = FrameAnim(
+        let anim = FrameAnim(
             from: current,
             to: next,
             fromCapsule: fromCap,
@@ -497,12 +560,12 @@ final class HUDPanel: NSPanel {
         if !HUDFrameMotion.matches(cardFrame, current) {
             setCardFrame(current, display: false)
         }
-        startFrameTimer()
+        setTicker(frameAnim: anim, chromeTick: activeChromeTick)
     }
 
     /// Capsule height on this frame. Falls back to the settled height once the ease ends.
     func displayedCapsuleHeight(fallback: CGFloat) -> CGFloat {
-        guard let anim = frameAnim else { return fallback }
+        guard let anim = activeFrameAnim else { return fallback }
         let linear = (Date().timeIntervalSinceReferenceDate - anim.start) / anim.duration
         if linear >= 1 { return anim.toCapsule }
         return HUDFrameMotion.scalar(from: anim.fromCapsule, to: anim.toCapsule, linearProgress: linear)
@@ -514,8 +577,8 @@ final class HUDPanel: NSPanel {
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         )
         guard resolved > 0 else { return }
-        chromeTick = (Date().timeIntervalSinceReferenceDate, resolved)
-        startFrameTimer()
+        let tick = ChromeTick(start: Date().timeIntervalSinceReferenceDate, duration: resolved)
+        setTicker(frameAnim: activeFrameAnim, chromeTick: tick)
     }
 
     var cardFrame: NSRect { Self.card(in: frame, margin: chromeMargin) }
@@ -543,44 +606,48 @@ final class HUDPanel: NSPanel {
     }
 
     private func presentedFrame() -> NSRect {
-        guard let anim = frameAnim else { return cardFrame }
+        guard let anim = activeFrameAnim else { return cardFrame }
         let linear = (Date().timeIntervalSinceReferenceDate - anim.start) / anim.duration
         if linear >= 1 { return anim.to }
         return HUDFrameMotion.frame(from: anim.from, to: anim.to, linearProgress: linear)
     }
 
     private func finishFrameAnimation(at rect: NSRect) {
-        frameAnim = nil
+        setTicker(frameAnim: nil, chromeTick: activeChromeTick)
         setCardFrame(rect, display: true)
         invalidateShadow()
-        if chromeTick == nil {
-            stopFrameTimer()
-        }
     }
 
     private func cancelFrameAnimation() {
-        frameAnim = nil
-        chromeTick = nil
-        stopFrameTimer()
+        setTicker(frameAnim: nil, chromeTick: nil)
     }
 
-    private func startFrameTimer() {
-        guard frameTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.stepFrameAnimation()
+    private func setTicker(frameAnim: FrameAnim?, chromeTick: ChromeTick?) {
+        if frameAnim == nil, chromeTick == nil {
+            if case .running(let timer, _, _) = ticker {
+                timer.invalidate()
             }
+            ticker = .idle
+            return
         }
-        RunLoop.main.add(timer, forMode: .common)
-        frameTimer = timer
-    }
-
-    private func stopFrameTimer() {
-        frameTimer?.invalidate()
-        frameTimer = nil
+        let timer: Timer
+        if case .running(let existing, _, _) = ticker {
+            timer = existing
+        } else {
+            let created = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.stepFrameAnimation()
+                }
+            }
+            RunLoop.main.add(created, forMode: .common)
+            timer = created
+        }
+        ticker = .running(timer: timer, frameAnim: frameAnim, chromeTick: chromeTick)
     }
 
     private func stepFrameAnimation() {
+        guard case .running(_, var frameAnim, var chromeTick) = ticker else { return }
+        let hadFrameAnim = frameAnim != nil
         let now = Date().timeIntervalSinceReferenceDate
         if let anim = frameAnim {
             let linear = (now - anim.start) / anim.duration
@@ -599,17 +666,15 @@ final class HUDPanel: NSPanel {
                 chromeTick = nil
             }
         }
-        onFrameStep?()
+        setTicker(frameAnim: frameAnim, chromeTick: chromeTick)
+        onFrameStep?(hadFrameAnim)
         displayIfNeeded()
-        if frameAnim == nil, chromeTick == nil {
-            stopFrameTimer()
-        }
     }
 
     func reveal() {
-        fadeToken += 1
-        let token = fadeToken
-        isFadingOut = false
+        nextFadeToken += 1
+        let token = nextFadeToken
+        fadeState = .revealing(token: token)
         let duration = HUDPanelFade.animationDuration(
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         )
@@ -624,8 +689,9 @@ final class HUDPanel: NSPanel {
         } completionHandler: { [weak self] in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.fadeToken == token else { return }
+                    guard let self, case .revealing(let current) = self.fadeState, current == token else { return }
                     self.alphaValue = 1
+                    self.fadeState = .idle
                 }
             }
         }
@@ -636,25 +702,25 @@ final class HUDPanel: NSPanel {
             completion()
             return
         }
-        fadeToken += 1
-        let token = fadeToken
-        isFadingOut = true
+        nextFadeToken += 1
+        let token = nextFadeToken
+        fadeState = .dismissing(token: token)
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let duration = HUDPanelFade.animationDuration(reduceMotion: reduce)
         // Drop key so ESC / typing do not stick on a vanishing card.
         resignKey()
         let fade = { [weak self] in
-            guard let self, self.fadeToken == token else { return }
+            guard let self, case .dismissing(let current) = self.fadeState, current == token else { return }
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = duration
                 self.animator().alphaValue = 0
             } completionHandler: { [weak self] in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, self.fadeToken == token else { return }
+                        guard let self, case .dismissing(let current) = self.fadeState, current == token else { return }
                         self.orderOut(nil)
                         self.alphaValue = 1
-                        self.isFadingOut = false
+                        self.fadeState = .idle
                         completion()
                     }
                 }

@@ -2,6 +2,94 @@ import AppKit
 import Foundation
 
 enum ReplyMarkdown {
+    /// Incremental cache for streamed replies. Parses completed balanced lines once and only re-parses the live tail.
+    struct IncrementalCache {
+        private var lastSource = ""
+        private var lastResult = AttributedString()
+        private var settledPrefix = ""
+        private var settledAttributed = AttributedString()
+
+        mutating func reset() {
+            lastSource = ""
+            lastResult = AttributedString()
+            settledPrefix = ""
+            settledAttributed = AttributedString()
+        }
+
+        mutating func attributed(_ source: String) -> AttributedString {
+            if source == lastSource {
+                return lastResult
+            }
+            if !settledPrefix.isEmpty, !source.hasPrefix(settledPrefix) {
+                reset()
+            }
+            let tailStart = source.index(source.startIndex, offsetBy: settledPrefix.count)
+            let tail = String(source[tailStart...])
+            advanceSettled(with: tail)
+            let remainingStart = source.index(source.startIndex, offsetBy: settledPrefix.count)
+            let remaining = String(source[remainingStart...])
+            let result: AttributedString
+            if remaining.isEmpty {
+                result = settledAttributed
+            } else {
+                let tailPiece = ReplyMarkdown.attributed(remaining)
+                if settledAttributed.characters.isEmpty {
+                    result = tailPiece
+                } else if tailPiece.characters.isEmpty {
+                    result = settledAttributed
+                } else {
+                    var combined = settledAttributed
+                    combined += AttributedString("\n")
+                    combined += tailPiece
+                    result = combined
+                }
+            }
+            lastSource = source
+            lastResult = result
+            return result
+        }
+
+        private mutating func advanceSettled(with chunk: String) {
+            guard let lastNewline = chunk.lastIndex(of: "\n") else { return }
+            let completedEnd = chunk.index(after: lastNewline)
+            let completed = chunk[..<completedEnd]
+            var activeFence: Fence?
+            var safePrefixEnd = completed.startIndex
+            var cursor = completed.startIndex
+
+            while cursor < completed.endIndex {
+                let lineEnd = completed[cursor...].firstIndex(of: "\n") ?? completed.endIndex
+                let line = String(completed[cursor..<lineEnd])
+                let nextCursor = lineEnd < completed.endIndex ? completed.index(after: lineEnd) : completed.endIndex
+                if let active = activeFence {
+                    if let close = ReplyMarkdown.fence(line),
+                       close.char == active.char,
+                       close.len >= active.len,
+                       close.info.isEmpty
+                    {
+                        activeFence = nil
+                        safePrefixEnd = nextCursor
+                    }
+                } else if let opened = ReplyMarkdown.fence(line) {
+                    activeFence = opened
+                } else {
+                    safePrefixEnd = nextCursor
+                }
+                cursor = nextCursor
+            }
+            guard safePrefixEnd > completed.startIndex else { return }
+            let newlySettled = String(completed[..<safePrefixEnd])
+            let piece = ReplyMarkdown.attributed(newlySettled)
+            if !piece.characters.isEmpty {
+                if !settledAttributed.characters.isEmpty {
+                    settledAttributed += AttributedString("\n")
+                }
+                settledAttributed += piece
+            }
+            settledPrefix += newlySettled
+        }
+    }
+
     static func attributed(_ source: String) -> AttributedString {
         var result = AttributedString()
         for segment in segments(in: source) {
@@ -171,7 +259,22 @@ enum ReplyMarkdown {
         return ("\(number). ", String(line[line.index(dot, offsetBy: 2)...]))
     }
 
+    private static func hasInlineMarkdownSyntax(_ source: String) -> Bool {
+        for byte in source.utf8 {
+            switch byte {
+            case 42, 95, 96, 91, 126, 92, 60: // * _ ` [ ~ \ <
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
     private static func inlineMarkdown(_ source: String) -> AttributedString {
+        guard hasInlineMarkdownSyntax(source) else {
+            return AttributedString(source)
+        }
         var options = AttributedString.MarkdownParsingOptions()
         options.interpretedSyntax = .inlineOnlyPreservingWhitespace
         options.failurePolicy = .returnPartiallyParsedIfPossible

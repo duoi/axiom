@@ -5,7 +5,14 @@ import KeyboardShortcuts
 final class StatusItemController: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let store = EndpointStore()
-    private lazy var hud = HUDController(store: store)
+    private var hudStorage: HUDController?
+    private var hud: HUDController {
+        if let existing = hudStorage { return existing }
+        let created = HUDController(store: store)
+        created.statusItemFrame = item.button?.window?.frame
+        hudStorage = created
+        return created
+    }
     private let debugItem = NSMenuItem(title: String(localized: "Debug"), action: #selector(debug), keyEquivalent: "")
 
     func start() {
@@ -24,15 +31,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
         item.menu = menu
         installMainMenu()
-        hud.statusItemFrame = item.button?.window?.frame
         KeyboardShortcuts.onKeyUp(for: .toggleHUD) { [weak self] in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.hud.toggle()
+                    guard let self else { return }
+                    self.hud.statusItemFrame = self.item.button?.window?.frame
+                    self.hud.toggle()
                 }
             }
         }
-        if !DebugRouting.enabled(by: CommandLine.arguments) {
+        if store.wakeOnAxiom, !DebugRouting.enabled(by: CommandLine.arguments) {
             hud.startVoiceIfNeeded()
         }
     }
@@ -84,7 +92,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     func shutdown() {
-        hud.shutdown()
+        hudStorage?.shutdown()
     }
 
     @objc private func show() {
@@ -107,7 +115,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func quit() {
-        hud.shutdown()
+        hudStorage?.shutdown()
         NSApp.terminate(nil)
     }
 

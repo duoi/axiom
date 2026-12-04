@@ -42,22 +42,45 @@ final class HUDChromeWrapper: NSView {
     var splitLeading: [NSView] = []
     var splitTrailing: [NSView] = []
     private var departingPills: [NSView] = []
-    private var pillSlide: PillSlide?
-    private(set) var isPouring = false
-    private(set) var pourOpening = true
-    private var pourStart: TimeInterval = 0
-    private var pourLatched = false
-    private var pourFromFrames: [CGRect]?
     private var livePillFrames: [CGRect] = []
-    private var handoffFrom: [CGRect]?
-    private var handoffStart: TimeInterval = 0
-    private var handoffScale: CGFloat = 1
-    private var handoffSpacing: CGFloat = 0
+    private var cachedPillWidths: [ObjectIdentifier: CGFloat] = [:]
+    private var splitMotion: SplitMotion = .settled
+
+    private enum SplitMotion {
+        case settled
+        case pour(Pour)
+        case handoff(Handoff)
+        case slide(PillSlide)
+    }
+
+    private struct Pour {
+        var opening: Bool
+        var start: TimeInterval
+        var latched = false
+        var fromFrames: [CGRect]?
+    }
+
+    private struct Handoff {
+        var from: [CGRect]
+        var start: TimeInterval
+        var scale: CGFloat
+        var spacing: CGFloat
+    }
 
     private struct PillSlide {
         var from: [ObjectIdentifier: NSRect]
         var start: TimeInterval
         var duration: TimeInterval
+    }
+
+    var isPouring: Bool {
+        if case .pour = splitMotion { return true }
+        return false
+    }
+
+    var pourOpening: Bool {
+        if case .pour(let pour) = splitMotion { return pour.opening }
+        return true
     }
 
     override init(frame frameRect: NSRect) {
@@ -141,38 +164,46 @@ final class HUDChromeWrapper: NSView {
             cancelPour()
             return
         }
-        pourFromFrames = isPouring ? livePillFrames : nil
-        isPouring = true
-        pourOpening = opening
-        pourStart = Date().timeIntervalSinceReferenceDate
-        if !opening { pourLatched = false }
+        finishDepartingPills()
+        let fromFrames = isPouring ? livePillFrames : nil
+        splitMotion = .pour(Pour(
+            opening: opening,
+            start: Date().timeIntervalSinceReferenceDate,
+            latched: false,
+            fromFrames: fromFrames
+        ))
         (window as? HUDPanel)?.beginChromeTick(duration: HUDFrameMotion.pourOpenTick)
     }
 
     func handoffPourToGrowth() {
-        guard isPouring else { return }
-        handoffFrom = livePillFrames
-        handoffScale = plate.map { view in
+        guard case .pour = splitMotion else { return }
+        let scale = plate.map { view in
             let settled = max(view.bounds.width, 1)
             return view.frame.width / settled
         } ?? 1
-        handoffSpacing = (superview as? NSGlassEffectContainerView)?.spacing ?? 0
-        handoffStart = Date().timeIntervalSinceReferenceDate
-        isPouring = false
-        pourLatched = true
-        pourFromFrames = nil
+        let spacing = (superview as? NSGlassEffectContainerView)?.spacing ?? 0
+        splitMotion = .handoff(Handoff(
+            from: livePillFrames,
+            start: Date().timeIntervalSinceReferenceDate,
+            scale: scale,
+            spacing: spacing
+        ))
     }
 
     func cancelPour() {
-        isPouring = false
-        pourLatched = false
-        pourFromFrames = nil
+        splitMotion = .settled
+        finishDepartingPills()
         livePillFrames = []
         (plate as? CardGlassView)?.holdsSettledHost = false
         (superview as? NSGlassEffectContainerView)?.spacing = HUDMaterial.glassContainerSpacing
     }
 
+    func invalidatePillWidths() {
+        cachedPillWidths.removeAll(keepingCapacity: true)
+    }
+
     func retirePill(_ view: NSView) {
+        cachedPillWidths.removeValue(forKey: ObjectIdentifier(view))
         guard !departingPills.contains(where: { $0 === view }) else { return }
         departingPills.append(view)
     }
@@ -182,7 +213,9 @@ final class HUDChromeWrapper: NSView {
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         )
         if duration == 0 {
-            pillSlide = nil
+            if case .slide = splitMotion {
+                splitMotion = .settled
+            }
             finishDepartingPills()
             return
         }
@@ -190,15 +223,17 @@ final class HUDChromeWrapper: NSView {
         for view in splitLeading + splitTrailing + departingPills where view.frame.width > 1 {
             from[ObjectIdentifier(view)] = view.frame
         }
-        pillSlide = PillSlide(
+        splitMotion = .slide(PillSlide(
             from: from,
             start: Date().timeIntervalSinceReferenceDate,
             duration: duration
-        )
+        ))
     }
 
     func cancelPillSlide() {
-        pillSlide = nil
+        if case .slide = splitMotion {
+            splitMotion = .settled
+        }
         finishDepartingPills()
     }
 
@@ -210,13 +245,37 @@ final class HUDChromeWrapper: NSView {
         layer?.masksToBounds = false
         let frames = splitFrames()
         let views = splitLeading + splitTrailing
-        if !isPouring, pillSlide == nil, pillWidthsNeedSlide(views: views, frames: frames.pills) {
+        if case .settled = splitMotion, pillWidthsNeedSlide(views: views, frames: frames.pills) {
             beginPillSlide()
             (window as? HUDPanel)?.beginChromeTick()
         }
-        let eased = isPouring ? 1 : pillSlideProgress()
-        let poured = isPouring ? pouredFrames(rest: frames.pills, plate: frames.placement.plate) : nil
-        let handed = poured == nil ? handoffFrames(rest: frames.pills, plate: frames.placement.plate) : nil
+        let poured: (pills: [CGRect], plate: CGRect, spacing: CGFloat)?
+        let handed: (pills: [CGRect], plate: CGRect, scale: CGFloat, spacing: CGFloat)?
+        let activeSlide: PillSlide?
+        let eased: CGFloat
+        switch splitMotion {
+        case .settled:
+            poured = nil
+            handed = nil
+            activeSlide = nil
+            eased = 1
+        case .pour(let pour):
+            poured = pouredFrames(pour, rest: frames.pills, plate: frames.placement.plate)
+            handed = nil
+            activeSlide = nil
+            eased = 1
+        case .handoff(let handoff):
+            poured = nil
+            handed = handoffFrames(handoff, rest: frames.pills, plate: frames.placement.plate)
+            activeSlide = nil
+            eased = 1
+        case .slide(let slide):
+            poured = nil
+            handed = nil
+            let progress = pillSlideProgress(slide)
+            activeSlide = progress < 1 ? slide : nil
+            eased = progress
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let plateFrame = poured?.plate ?? handed?.plate ?? frames.placement.plate
@@ -256,14 +315,10 @@ final class HUDChromeWrapper: NSView {
         let pillTargets = poured?.pills ?? handed?.pills ?? frames.pills
         livePillFrames = pillTargets
         for (view, frame) in zip(views, pillTargets) {
-            if poured != nil {
-                placePill(view, target: frame, eased: 1)
-            } else {
-                placePill(view, target: frame, eased: eased)
-            }
+            placePill(view, target: frame, slide: activeSlide, eased: eased)
         }
         for view in departingPills {
-            let from = pillSlide?.from[ObjectIdentifier(view)] ?? view.frame
+            let from = activeSlide?.from[ObjectIdentifier(view)] ?? view.frame
             var frame = from
             if let rowY { frame.origin.y = rowY }
             view.frame = frame
@@ -286,21 +341,20 @@ final class HUDChromeWrapper: NSView {
         }
     }
 
-    private func pillSlideProgress() -> CGFloat {
-        guard let slide = pillSlide else { return 1 }
+    private func pillSlideProgress(_ slide: PillSlide) -> CGFloat {
         let linear = (Date().timeIntervalSinceReferenceDate - slide.start) / slide.duration
         if linear >= 1 {
-            pillSlide = nil
+            splitMotion = .settled
             return 1
         }
         return CGFloat(HUDFrameMotion.easeInOut(linear))
     }
 
-    private func placePill(_ view: NSView, target: NSRect, eased: CGFloat) {
+    private func placePill(_ view: NSView, target: NSRect, slide: PillSlide?, eased: CGFloat) {
         let id = ObjectIdentifier(view)
         let frame: NSRect
         let alpha: CGFloat
-        if let from = pillSlide?.from[id], eased < 1 {
+        if let from = slide?.from[id], eased < 1 {
             frame = NSRect(
                 x: from.origin.x + (target.origin.x - from.origin.x) * eased,
                 y: target.origin.y,
@@ -308,7 +362,7 @@ final class HUDChromeWrapper: NSView {
                 height: target.height
             )
             alpha = 1
-        } else if pillSlide != nil, pillSlide?.from[id] == nil, eased < 1 {
+        } else if slide != nil, slide?.from[id] == nil, eased < 1 {
             frame = target
             alpha = eased
         } else {
@@ -328,25 +382,26 @@ final class HUDChromeWrapper: NSView {
         }
     }
 
-    private func pouredFrames(rest: [CGRect], plate: CGRect) -> (pills: [CGRect], plate: CGRect, spacing: CGFloat)? {
-        guard isPouring, !rest.isEmpty else { return nil }
-        let elapsed = Date().timeIntervalSinceReferenceDate - pourStart
+    private func pouredFrames(_ pour: Pour, rest: [CGRect], plate: CGRect) -> (pills: [CGRect], plate: CGRect, spacing: CGFloat)? {
+        guard !rest.isEmpty else {
+            splitMotion = .settled
+            return nil
+        }
+        let elapsed = Date().timeIntervalSinceReferenceDate - pour.start
         if elapsed >= HUDFrameMotion.pourOpenTick {
-            isPouring = false
-            pourLatched = false
-            pourFromFrames = nil
+            splitMotion = .settled
             return nil
         }
         let ranks = HUDFrameMotion.pourRanks(midXs: rest.map(\.midX), cardWidth: bounds.width)
         let pills: [CGRect] = rest.enumerated().map { index, end in
             let tuck = HUDFrameMotion.tuckedPillFrame(rest: end, plate: plate, cardWidth: bounds.width)
-            if let prior = pourFromFrames, prior.indices.contains(index) {
-                let progress = pourOpening
+            if let prior = pour.fromFrames, prior.indices.contains(index) {
+                let progress = pour.opening
                     ? HUDFrameMotion.pourSpring(elapsed: elapsed)
                     : HUDFrameMotion.pourDismissProgress(elapsed: elapsed)
                 return HUDFrameMotion.pouredPillFrame(
                     from: prior[index],
-                    to: pourOpening ? end : tuck,
+                    to: pour.opening ? end : tuck,
                     presentation: progress
                 )
             }
@@ -354,40 +409,47 @@ final class HUDChromeWrapper: NSView {
             let openness = HUDFrameMotion.pourPresentation(
                 elapsed: elapsed,
                 delay: HUDFrameMotion.pourDelay(rank: ranks[index]),
-                opening: pourOpening
+                opening: pour.opening
             )
             return HUDFrameMotion.pouredPillFrame(from: tuck, to: end, presentation: openness)
         }
         let slowest = pills.map { plate.minY - $0.maxY }.min() ?? HUDSplitChromeLayout.pillGap
         var spacing = HUDFrameMotion.pourSpacing(slowestVerticalGap: slowest)
-        if pourOpening, slowest >= HUDSplitChromeLayout.pillGap {
-            pourLatched = true
+        var latched = pour.latched
+        if pour.opening, slowest >= HUDSplitChromeLayout.pillGap, !latched {
+            latched = true
+            var updated = pour
+            updated.latched = true
+            splitMotion = .pour(updated)
         }
-        if pourLatched { spacing = 0 }
-        let lead = HUDFrameMotion.pourPresentation(elapsed: elapsed, delay: 0, opening: pourOpening)
+        if latched { spacing = 0 }
+        let lead = HUDFrameMotion.pourPresentation(elapsed: elapsed, delay: 0, opening: pour.opening)
         let scale = HUDFrameMotion.pourCapsuleScale(presentation: lead)
         return (pills, HUDFrameMotion.scaledPlateFrame(plate: plate, scale: scale), spacing)
     }
 
-    private func handoffFrames(rest: [CGRect], plate: CGRect) -> (pills: [CGRect], plate: CGRect, scale: CGFloat, spacing: CGFloat)? {
-        guard let from = handoffFrom, from.count == rest.count else { return nil }
+    private func handoffFrames(_ handoff: Handoff, rest: [CGRect], plate: CGRect) -> (pills: [CGRect], plate: CGRect, scale: CGFloat, spacing: CGFloat)? {
+        guard handoff.from.count == rest.count else {
+            splitMotion = .settled
+            return nil
+        }
         let duration = HUDFrameMotion.duration(
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         )
-        let linear = duration == 0 ? 1 : (Date().timeIntervalSinceReferenceDate - handoffStart) / duration
+        let linear = duration == 0 ? 1 : (Date().timeIntervalSinceReferenceDate - handoff.start) / duration
         if linear >= 1 {
-            handoffFrom = nil
+            splitMotion = .settled
             return nil
         }
         let t = CGFloat(HUDFrameMotion.easeInOut(linear))
-        let pills = zip(from, rest).map { start, end in
+        let pills = zip(handoff.from, rest).map { start, end in
             HUDFrameMotion.pouredPillFrame(from: start, to: end, presentation: t)
         }
-        let scale = handoffScale + (1 - handoffScale) * t
+        let scale = handoff.scale + (1 - handoff.scale) * t
         let width = plate.width * scale
         let height = plate.height * scale
         let frame = CGRect(x: plate.midX - width / 2, y: plate.maxY - height, width: width, height: height)
-        return (pills, frame, scale, handoffSpacing * (1 - t))
+        return (pills, frame, scale, handoff.spacing * (1 - t))
     }
 
     private func applyCapsuleRadius(_ radius: CGFloat) {
@@ -434,16 +496,23 @@ final class HUDChromeWrapper: NSView {
     }
 
     private func measuredPillWidth(_ view: NSView) -> CGFloat {
+        let key = ObjectIdentifier(view)
+        if let cached = cachedPillWidths[key] {
+            return cached
+        }
         view.layoutSubtreeIfNeeded()
         let fitted = view.fittingSize.width
         let width = (fitted > 1 && fitted < 2_000) ? fitted : view.bounds.width
-        return max(HUDSplitChromeLayout.pillHeight, ceil(width))
+        let resolved = max(HUDSplitChromeLayout.pillHeight, ceil(width))
+        cachedPillWidths[key] = resolved
+        return resolved
     }
 }
 
 final class ErrorLipBand: NSView {
     private let host: ClickThroughHosting<ErrorLipContent>
     private let fill = CAGradientLayer()
+    private var lastMessage: HUDErrorLip.Message?
 
     override init(frame frameRect: NSRect) {
         host = ClickThroughHosting(
@@ -470,7 +539,9 @@ final class ErrorLipBand: NSView {
     required init?(coder: NSCoder) { return nil }
 
     func setCopyOpacity(_ value: CGFloat) {
-        host.alphaValue = value
+        if abs(host.alphaValue - value) > 0.001 {
+            host.alphaValue = value
+        }
     }
 
     func apply(
@@ -478,6 +549,8 @@ final class ErrorLipBand: NSView {
         onTap: @escaping () -> Void,
         onDismiss: @escaping () -> Void
     ) {
+        guard lastMessage != message else { return }
+        lastMessage = message
         host.rootView = ErrorLipContent(
             text: message.text,
             action: message.action,

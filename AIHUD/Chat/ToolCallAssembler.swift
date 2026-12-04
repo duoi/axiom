@@ -33,39 +33,84 @@ enum ToolCallAssembler {
         var arguments = ""
     }
 
-    static func assemble(wire: Wire, lines: [String]) -> AssembledTools {
-        var text = ""
-        var drafts: [Int: Draft] = [:]
-        var truncated = false
-        for line in lines {
-            guard let object = jsonObject(from: line) else { continue }
+    private enum CompletionState {
+        case complete
+        case truncated
+    }
+
+    struct Accumulator {
+        let wire: Wire
+        let collectText: Bool
+        private var text = ""
+        private var drafts: [Int: Draft] = [:]
+        private var completion: CompletionState = .complete
+
+        init(wire: Wire, collectText: Bool = true) {
+            self.wire = wire
+            self.collectText = collectText
+        }
+
+        mutating func absorb(_ object: [String: Any]) {
+            var ignored = ""
             switch wire {
             case .completions:
-                absorbCompletions(object, text: &text, drafts: &drafts, truncated: &truncated)
+                if collectText {
+                    ToolCallAssembler.absorbCompletions(object, text: &text, drafts: &drafts, completion: &completion)
+                } else {
+                    ToolCallAssembler.absorbCompletions(object, text: &ignored, drafts: &drafts, completion: &completion)
+                }
             case .anthropic:
-                absorbAnthropic(object, text: &text, drafts: &drafts, truncated: &truncated)
+                if collectText {
+                    ToolCallAssembler.absorbAnthropic(object, text: &text, drafts: &drafts, completion: &completion)
+                } else {
+                    ToolCallAssembler.absorbAnthropic(object, text: &ignored, drafts: &drafts, completion: &completion)
+                }
             case .responses:
-                absorbResponses(object, text: &text, drafts: &drafts, truncated: &truncated)
+                if collectText {
+                    ToolCallAssembler.absorbResponses(object, text: &text, drafts: &drafts, completion: &completion)
+                } else {
+                    ToolCallAssembler.absorbResponses(object, text: &ignored, drafts: &drafts, completion: &completion)
+                }
             }
         }
-        let calls = drafts.keys.sorted().compactMap { index -> ToolCall? in
-            guard let draft = drafts[index], !draft.id.isEmpty else { return nil }
-            return ToolCall(id: draft.id, name: draft.name, arguments: draft.arguments)
+
+        func finish() -> AssembledTools {
+            let calls = drafts.keys.sorted().compactMap { index -> ToolCall? in
+                guard let draft = drafts[index], !draft.id.isEmpty else { return nil }
+                return ToolCall(id: draft.id, name: draft.name, arguments: draft.arguments)
+            }
+            return AssembledTools(text: text, calls: calls, truncated: completion == .truncated)
         }
-        return AssembledTools(text: text, calls: calls, truncated: truncated)
+
+        func trailingEvents() -> [ChatStreamEvent] {
+            let assembled = finish()
+            if assembled.calls.isEmpty {
+                return [.done]
+            }
+            return [.toolCalls(assembled.calls, truncated: assembled.truncated), .done]
+        }
+    }
+
+    static func assemble(wire: Wire, lines: [String]) -> AssembledTools {
+        var accumulator = Accumulator(wire: wire)
+        for line in lines {
+            guard let object = jsonObject(from: line) else { continue }
+            accumulator.absorb(object)
+        }
+        return accumulator.finish()
     }
 
     private static func absorbCompletions(
         _ object: [String: Any],
         text: inout String,
         drafts: inout [Int: Draft],
-        truncated: inout Bool
+        completion: inout CompletionState
     ) {
         guard let choices = object["choices"] as? [[String: Any]],
               let choice = choices.first
         else { return }
         if choice["finish_reason"] as? String == "length" {
-            truncated = true
+            completion = .truncated
         }
         guard let delta = choice["delta"] as? [String: Any] else { return }
         if let content = delta["content"] as? String {
@@ -94,7 +139,7 @@ enum ToolCallAssembler {
         _ object: [String: Any],
         text: inout String,
         drafts: inout [Int: Draft],
-        truncated: inout Bool
+        completion: inout CompletionState
     ) {
         let type = object["type"] as? String
         let index = object["index"] as? Int ?? 0
@@ -131,7 +176,7 @@ enum ToolCallAssembler {
            let delta = object["delta"] as? [String: Any],
            delta["stop_reason"] as? String == "max_tokens"
         {
-            truncated = true
+            completion = .truncated
         }
     }
 
@@ -139,12 +184,12 @@ enum ToolCallAssembler {
         _ object: [String: Any],
         text: inout String,
         drafts: inout [Int: Draft],
-        truncated: inout Bool
+        completion: inout CompletionState
     ) {
         let type = object["type"] as? String
         let index = object["output_index"] as? Int ?? 0
         if type == "response.incomplete" {
-            truncated = true
+            completion = .truncated
         }
         if type == "response.output_text.delta", let delta = object["delta"] as? String {
             text += delta

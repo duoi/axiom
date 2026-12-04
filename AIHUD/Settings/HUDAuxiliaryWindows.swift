@@ -11,14 +11,15 @@ extension HUDController {
         DebugPreviewStore.shared.setDebugEnabled(true)
         DebugHTTPTranscript.setArmed(true)
         model.debugDriven = true
+        voiceTask?.cancel()
+        voiceTask = nil
+        transitionVoice(to: .off)
         stopCapture()
         show()
         let window = debugWindow ?? makeDebugWindow()
         debugWindow = window
         placeDebugWindow(window)
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
+        activateAuxiliaryWindow(window)
     }
 
     func openTranscript() {
@@ -41,9 +42,7 @@ extension HUDController {
         }
         // Transcript is a normal titled window so scrolling and copy work.
         // Do not activate just to keep the HUD; activate only for this reader.
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
+        activateAuxiliaryWindow(window)
     }
 
     func present(window: NSWindow, remembering: (NSWindow) -> Void) {
@@ -59,9 +58,28 @@ extension HUDController {
                 y: visible.midY - size.height / 2
             ))
         }
+        activateAuxiliaryWindow(window)
+    }
+
+    private func activateAuxiliaryWindow(_ window: NSWindow) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
+    }
+
+    private func syncAuxiliaryWindowPolicy(excluding closing: NSWindow?) {
+        let openWindows = [settingsWindow, debugWindow, transcriptWindow]
+            .compactMap { $0 }
+            .filter { $0 !== closing && $0.isVisible }
+        if openWindows.isEmpty {
+            NSApp.setActivationPolicy(.accessory)
+        }
+        let debugOrTranscriptOpen = [debugWindow, transcriptWindow]
+            .compactMap { $0 }
+            .contains { $0 !== closing && $0.isVisible }
+        if !debugOrTranscriptOpen {
+            DebugHTTPTranscript.setArmed(false)
+        }
     }
 
     func placeDebugWindow(_ window: NSWindow) {
@@ -94,6 +112,7 @@ extension HUDController {
         window.toolbarStyle = .unified
         window.contentView = host
         window.contentMinSize = HUDMetrics.settingsSize
+        window.isOneShot = true
         window.isReleasedWhenClosed = false
         window.delegate = self
         return window
@@ -113,6 +132,7 @@ extension HUDController {
         window.title = String(localized: "Debug")
         window.contentView = host
         window.contentMinSize = HUDMetrics.debugSize
+        window.isOneShot = true
         window.isReleasedWhenClosed = false
         window.delegate = self
         return window
@@ -130,6 +150,7 @@ extension HUDController {
         window.title = String(localized: "Axiom transcript")
         window.contentView = host
         window.contentMinSize = NSSize(width: 480, height: 320)
+        window.isOneShot = true
         window.isReleasedWhenClosed = false
         window.delegate = self
         return window
@@ -140,21 +161,25 @@ extension HUDController {
         let closingSettings = window == settingsWindow
         let closingDebug = window == debugWindow
         let closingTranscript = window == transcriptWindow
-        if closingTranscript {
-            DebugTranscriptStore.shared.windowVisible = false
-        }
         guard closingSettings || closingDebug || closingTranscript else { return }
-        let settingsOpen = !closingSettings && settingsWindow?.isVisible == true
-        let debugOpen = !closingDebug && debugWindow?.isVisible == true
-        let transcriptOpen = !closingTranscript && transcriptWindow?.isVisible == true
+        if closingSettings {
+            // Drop the SwiftUI Settings hierarchy and window backing store once closed.
+            settingsWindow = nil
+        }
+        if closingTranscript {
+            transcriptWindow = nil
+            DebugTranscriptStore.shared.windowVisible = false
+            DebugTranscriptStore.shared.clear()
+        }
         if closingDebug {
             // Its preview TimelineViews never pause, so a closed window kept around redraws at 30 fps.
             debugWindow = nil
             model.debugDriven = false
+            if transcriptWindow == nil {
+                DebugTranscriptStore.shared.clear()
+            }
             startVoiceIfNeeded()
         }
-        if !settingsOpen && !debugOpen && !transcriptOpen {
-            NSApp.setActivationPolicy(.accessory)
-        }
+        syncAuxiliaryWindowPolicy(excluding: window)
     }
 }

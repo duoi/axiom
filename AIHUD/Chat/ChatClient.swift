@@ -60,7 +60,11 @@ struct ChatClient: Sendable {
     }
 
     func stream(_ request: ChatRequest) -> AsyncThrowingStream<ChatStreamEvent, Error> {
-        SSEStream.run(session: session, wire: .completions, parse: SSEParser.parse(line:)) {
+        SSEStream.run(
+            session: session,
+            wire: .completions,
+            parseObject: SSEParser.parse(object:)
+        ) {
             var urlRequest = URLRequest(url: request.url)
             urlRequest.httpMethod = "POST"
             urlRequest.setValue("Bearer \(request.apiKey)", forHTTPHeaderField: "Authorization")

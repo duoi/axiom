@@ -1,5 +1,7 @@
-import AppKit
+import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 enum AttachmentError: Equatable, Error {
     case tooMany
@@ -50,12 +52,23 @@ enum AttachmentPolicy {
     }
 
     private static func jpegData(from data: Data) -> Data? {
-        guard let image = NSImage(data: data),
-              let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff)
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else {
             return nil
         }
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output as CFMutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.85]
+        CGImageDestinationAddImage(destination, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
     }
 }

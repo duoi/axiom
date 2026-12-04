@@ -61,17 +61,51 @@ enum SettingsPage: String, CaseIterable, Identifiable, Hashable {
 }
 
 struct SettingsView: View {
+    private enum ProviderPresentation: Equatable {
+        case idle
+        case choosingProvider
+        case openingDraft(EndpointAddChoice)
+        case editing(ChatEndpoint)
+    }
+
     @Bindable var store: EndpointStore
     @Bindable var model: HUDModel
     @State private var page: SettingsPage
     @State private var columns = NavigationSplitViewVisibility.all
-    @State private var editingEndpoint: ChatEndpoint?
-    @State private var choosingProvider = false
-    @State private var pendingAdd: EndpointAddChoice?
+    @State private var providerPresentation: ProviderPresentation = .idle
     @State private var historyDetail: HistoryEntry?
     @State private var permissionRefresh = 0
     @State private var loginStatus = SMAppService.mainApp.status
     @State private var loginError: String?
+
+    private var choosingProviderBinding: Binding<Bool> {
+        Binding(
+            get: { providerPresentation == .choosingProvider },
+            set: { presented in
+                if presented {
+                    providerPresentation = .choosingProvider
+                } else if providerPresentation == .choosingProvider {
+                    providerPresentation = .idle
+                }
+            }
+        )
+    }
+
+    private var editingEndpointBinding: Binding<ChatEndpoint?> {
+        Binding(
+            get: {
+                if case .editing(let endpoint) = providerPresentation { return endpoint }
+                return nil
+            },
+            set: { endpoint in
+                if let endpoint {
+                    providerPresentation = .editing(endpoint)
+                } else if case .editing = providerPresentation {
+                    providerPresentation = .idle
+                }
+            }
+        )
+    }
 
     init(store: EndpointStore, model: HUDModel, page: SettingsPage = .launchPage()) {
         self.store = store
@@ -295,8 +329,8 @@ struct SettingsView: View {
                 HStack {
                     Spacer()
                     // A Menu in a grouped form row ignored real clicks, so this is a plain button and a popover.
-                    Button("Add Provider…") { choosingProvider = true }
-                        .popover(isPresented: $choosingProvider, arrowEdge: .bottom) {
+                    Button("Add Provider…") { providerPresentation = .choosingProvider }
+                        .popover(isPresented: choosingProviderBinding, arrowEdge: .bottom) {
                             addProviderList
                         }
                 }
@@ -412,21 +446,21 @@ struct SettingsView: View {
             }
         }
         .onAppear {
-            if editingEndpoint == nil {
+            if providerPresentation == .idle {
                 if let preset = SettingsPage.editPreset(),
                    let match = store.endpoints.first(where: { $0.presetID == preset })
                 {
-                    editingEndpoint = match
+                    providerPresentation = .editing(match)
                 } else if CommandLine.arguments.contains("--edit-endpoint") {
                     if let existing = store.selectedEndpoint ?? store.endpoints.first,
                        EndpointTablePolicy.allowsEdit(existing.id)
                     {
-                        editingEndpoint = existing
+                        providerPresentation = .editing(existing)
                     }
                 }
             }
         }
-        .sheet(item: $editingEndpoint) { endpoint in
+        .sheet(item: editingEndpointBinding) { endpoint in
             EndpointEditorView(store: store, endpoint: endpoint)
         }
     }
@@ -445,8 +479,7 @@ struct SettingsView: View {
         .frame(width: 260, height: 380)
         // The editor sheet opens once the popover is gone; presenting both at once drops the sheet.
         .onDisappear {
-            if let choice = pendingAdd {
-                pendingAdd = nil
+            if case .openingDraft(let choice) = providerPresentation {
                 beginDraft(choice)
             }
         }
@@ -454,8 +487,7 @@ struct SettingsView: View {
 
     private func addProviderButton(_ title: String, _ choice: EndpointAddChoice) -> some View {
         AddProviderRow(title: title) {
-            pendingAdd = choice
-            choosingProvider = false
+            providerPresentation = .openingDraft(choice)
         }
     }
 
@@ -559,7 +591,7 @@ struct SettingsView: View {
     }
 
     private func beginDraft(_ choice: EndpointAddChoice) {
-        editingEndpoint = store.draftEndpoint(for: choice)
+        providerPresentation = .editing(store.draftEndpoint(for: choice))
     }
 
     private func presentEditor(_ endpoint: ChatEndpoint) {
@@ -570,9 +602,9 @@ struct SettingsView: View {
         )
         guard let editorID = next.opensEditor else { return }
         if let existing = store.endpoints.first(where: { $0.id == editorID }) {
-            editingEndpoint = existing
+            providerPresentation = .editing(existing)
         } else if endpoint.id == editorID {
-            editingEndpoint = endpoint
+            providerPresentation = .editing(endpoint)
         }
     }
 

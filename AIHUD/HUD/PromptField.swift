@@ -206,10 +206,27 @@ final class PromptHostView: NSView, PromptEditing {
         didSet { applyPlaceholder() }
     }
 
-    var isMultiline = false {
-        didSet {
-            guard oldValue != isMultiline else { return }
-            syncEditorText(from: oldValue)
+    private enum EditorMode {
+        case singleLine
+        case multiline
+    }
+
+    private enum ShimmerState {
+        case off
+        case running(clock: PromptShimmerClock, timer: Timer)
+    }
+
+    private var mode: EditorMode = .singleLine
+    private var shimmerState: ShimmerState = .off
+
+    var isMultiline: Bool {
+        get { mode == .multiline }
+        set {
+            let next: EditorMode = newValue ? .multiline : .singleLine
+            guard mode != next else { return }
+            let wasMultiline = mode == .multiline
+            mode = next
+            syncEditorText(from: wasMultiline)
             mountEditor()
         }
     }
@@ -234,19 +251,15 @@ final class PromptHostView: NSView, PromptEditing {
         }
     }
 
-    private var shimmerClock: PromptShimmerClock?
-    private var shimmerTimer: Timer?
-
     func redrawInFlightShimmer() {
         field.needsDisplay = true
         textView.needsDisplay = true
     }
 
     private func startShimmerClock() {
-        guard shimmerTimer == nil else { return }
-        let clock = shimmerClock ?? PromptShimmerClock()
+        guard case .off = shimmerState else { return }
+        let clock = PromptShimmerClock()
         clock.host = self
-        shimmerClock = clock
         let timer = Timer(
             timeInterval: 1.0 / 30.0,
             target: clock,
@@ -255,19 +268,23 @@ final class PromptHostView: NSView, PromptEditing {
             repeats: true
         )
         RunLoop.main.add(timer, forMode: .common)
-        shimmerTimer = timer
+        shimmerState = .running(clock: clock, timer: timer)
     }
 
     private func stopShimmerClock() {
-        shimmerTimer?.invalidate()
-        shimmerTimer = nil
+        if case .running(_, let timer) = shimmerState {
+            timer.invalidate()
+        }
+        shimmerState = .off
         field.needsDisplay = true
         textView.needsDisplay = true
     }
 
     deinit {
         MainActor.assumeIsolated {
-            shimmerTimer?.invalidate()
+            if case .running(_, let timer) = shimmerState {
+                timer.invalidate()
+            }
         }
     }
 
@@ -733,6 +750,7 @@ final class PromptTextView: NSTextView, NSTextViewDelegate, PromptEditing {
     }
 }
 
+@MainActor
 private final class PromptShimmerClock: NSObject {
     weak var host: PromptHostView?
 
@@ -741,18 +759,20 @@ private final class PromptShimmerClock: NSObject {
     }
 }
 
+@MainActor
 enum PromptShimmerBand {
+    private static let gradient = NSGradient(colors: [
+        NSColor.white.withAlphaComponent(0),
+        NSColor.white,
+        NSColor.white.withAlphaComponent(0),
+    ])
+
     static func draw(in rect: NSRect) {
         let width = max(rect.width, 1)
         let band = max(width * 0.42, 36)
         let phase = InFlightPromptShimmer.bandPhase(at: Date(), duration: InFlightPromptShimmer.bandDuration)
         let x = rect.minX - band + phase * (width + band)
         let bandRect = NSRect(x: x, y: rect.minY, width: band, height: rect.height)
-        guard let gradient = NSGradient(colors: [
-            NSColor.white.withAlphaComponent(0),
-            NSColor.white,
-            NSColor.white.withAlphaComponent(0),
-        ]) else { return }
-        gradient.draw(in: bandRect, angle: 0)
+        gradient?.draw(in: bandRect, angle: 0)
     }
 }

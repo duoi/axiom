@@ -99,11 +99,10 @@ enum CaptureHighlight {
             panel.animator().alphaValue = 1
         }
         let hold = max(0, duration - edgeFadeDuration * 2)
-        DispatchQueue.main.asyncAfter(deadline: .now() + edgeFadeDuration + hold) { [weak panel] in
-            MainActor.assumeIsolated {
-                guard let panel, panel !== GlowPanelStore.persistent else { return }
-                dismissOpacityOnly(panel)
-            }
+        Task { @MainActor [weak panel] in
+            try? await Task.sleep(for: .seconds(edgeFadeDuration + hold))
+            guard let panel, panel !== GlowPanelStore.activePanel else { return }
+            dismissOpacityOnly(panel)
         }
     }
 
@@ -116,7 +115,7 @@ enum CaptureHighlight {
             panel.animator().alphaValue = 0
         }, completionHandler: {
             MainActor.assumeIsolated {
-                guard panel !== GlowPanelStore.persistent else { return }
+                guard panel !== GlowPanelStore.activePanel else { return }
                 panel.orderOut(nil)
                 panel.close()
             }
@@ -141,7 +140,8 @@ enum CaptureHighlight {
         let pad = max(spec.padding, 4)
         // Dictation uses the HUD plate frame already in AppKit space.
         let contentFrame = panelFrame(capturing: frame, padding: pad)
-        if let existing = GlowPanelStore.persistent {
+        switch GlowPanelStore.persistent {
+        case .visible(let existing, _):
             existing.relayout(
                 contentFrame: contentFrame,
                 contentCornerRadius: cornerRadius,
@@ -151,22 +151,39 @@ enum CaptureHighlight {
             )
             existing.alphaValue = 1
             existing.orderFrontRegardless()
-            return
-        }
-        let panel = HighlightPanel(
-            contentFrame: contentFrame,
-            contentCornerRadius: cornerRadius,
-            inset: pad,
-            variation: variation,
-            spec: spec
-        )
-        GlowPanelStore.persistent = panel
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = edgeFadeDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
+        case .fadingOut(let existing, _):
+            let token = GlowPanelStore.claimToken()
+            GlowPanelStore.persistent = .visible(existing, token: token)
+            existing.relayout(
+                contentFrame: contentFrame,
+                contentCornerRadius: cornerRadius,
+                inset: pad,
+                variation: variation,
+                spec: spec
+            )
+            existing.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = edgeFadeDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                existing.animator().alphaValue = 1
+            }
+        case .hidden:
+            let panel = HighlightPanel(
+                contentFrame: contentFrame,
+                contentCornerRadius: cornerRadius,
+                inset: pad,
+                variation: variation,
+                spec: spec
+            )
+            let token = GlowPanelStore.claimToken()
+            GlowPanelStore.persistent = .visible(panel, token: token)
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = edgeFadeDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+            }
         }
     }
 
@@ -176,20 +193,28 @@ enum CaptureHighlight {
         cornerRadius: CGFloat,
         context: IntelligenceGlowContext = .listening
     ) {
-        guard GlowPanelStore.persistent != nil else { return }
+        guard GlowPanelStore.isVisible else { return }
         showPersistent(frame: frame, cornerRadius: cornerRadius, context: context)
     }
 
     @MainActor
     static func hidePersistent() {
-        guard let panel = GlowPanelStore.persistent else { return }
-        GlowPanelStore.persistent = nil
+        guard case .visible(let panel, _) = GlowPanelStore.persistent else { return }
+        let token = GlowPanelStore.claimToken()
+        GlowPanelStore.persistent = .fadingOut(panel, token: token)
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = edgeFadeDuration
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0
         }, completionHandler: {
             MainActor.assumeIsolated {
+                guard case .fadingOut(let active, let current) = GlowPanelStore.persistent,
+                      current == token,
+                      active === panel
+                else {
+                    return
+                }
+                GlowPanelStore.persistent = .hidden
                 panel.orderOut(nil)
                 panel.close()
             }
@@ -202,14 +227,38 @@ enum CaptureHighlight {
         cornerRadius: CGFloat,
         context: IntelligenceGlowContext = .listening
     ) {
-        guard GlowPanelStore.persistent != nil else { return }
+        guard GlowPanelStore.isVisible else { return }
         showPersistent(frame: frame, cornerRadius: cornerRadius, context: context)
     }
 }
 
 @MainActor
 private enum GlowPanelStore {
-    static var persistent: HighlightPanel?
+    enum PersistentState {
+        case hidden
+        case visible(HighlightPanel, token: Int)
+        case fadingOut(HighlightPanel, token: Int)
+    }
+
+    static var persistent: PersistentState = .hidden
+    private static var nextToken = 0
+
+    static func claimToken() -> Int {
+        nextToken += 1
+        return nextToken
+    }
+
+    static var activePanel: HighlightPanel? {
+        switch persistent {
+        case .hidden: nil
+        case .visible(let panel, _), .fadingOut(let panel, _): panel
+        }
+    }
+
+    static var isVisible: Bool {
+        if case .visible = persistent { return true }
+        return false
+    }
 }
 
 @MainActor
@@ -255,8 +304,13 @@ private final class HighlightPanel: NSPanel {
         variation: IntelligenceGlowVariation,
         spec: IntelligenceGlowSpec
     ) {
-        setFrame(contentFrame, display: true)
-        glowView.frame = NSRect(origin: .zero, size: contentFrame.size)
+        if frame != contentFrame {
+            setFrame(contentFrame, display: true)
+        }
+        let targetBounds = NSRect(origin: .zero, size: contentFrame.size)
+        if glowView.frame != targetBounds {
+            glowView.frame = targetBounds
+        }
         glowView.apply(
             cornerRadius: contentCornerRadius,
             inset: inset,
@@ -280,10 +334,36 @@ private final class IntelligenceGlowCAView: NSView {
         NSColor(red: 198 / 255, green: 134 / 255, blue: 255 / 255, alpha: 1).cgColor
     ]
 
+    private struct LayerSignature: Equatable {
+        var variation: IntelligenceGlowVariation
+        var spec: IntelligenceGlowSpec
+        var reduceMotion: Bool
+    }
+
+    private struct GlowLayerSet {
+        var container: CALayer
+        var mask: CAShapeLayer
+        var gradient: CAGradientLayer
+        var hasBlur: Bool
+    }
+
+    private struct SweepLayerSet {
+        var base: CAShapeLayer
+        var container: CALayer
+        var mask: CAShapeLayer
+        var gradient: CAGradientLayer
+    }
+
     private var cornerRadius: CGFloat = 14
     private var inset: CGFloat = 14
     private var variation: IntelligenceGlowVariation = .overlay
     private var spec: IntelligenceGlowSpec = .resolved(from: .listening)
+    private var builtSignature: LayerSignature?
+    private var lastBounds: CGRect = .zero
+    private var lastCornerRadius: CGFloat = -1
+    private var lastInset: CGFloat = -1
+    private var glowLayers: [GlowLayerSet] = []
+    private var sweepLayer: SweepLayerSet?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -302,25 +382,89 @@ private final class IntelligenceGlowCAView: NSView {
         variation: IntelligenceGlowVariation,
         spec: IntelligenceGlowSpec
     ) {
+        let changed = self.cornerRadius != cornerRadius
+            || self.inset != inset
+            || self.variation != variation
+            || self.spec != spec
         self.cornerRadius = cornerRadius
         self.inset = inset
         self.variation = variation
         self.spec = spec
-        rebuildLayers()
+        if changed || builtSignature == nil {
+            syncLayers()
+        }
     }
 
     override func layout() {
         super.layout()
-        rebuildLayers()
+        syncLayers()
     }
 
-    private func rebuildLayers() {
+    private func syncLayers() {
         guard let root = layer else { return }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let signature = LayerSignature(variation: variation, spec: spec, reduceMotion: reduceMotion)
+        if builtSignature == signature {
+            if lastBounds == root.bounds && lastCornerRadius == cornerRadius && lastInset == inset {
+                return
+            }
+            updateGeometry(in: root)
+            return
+        }
+        rebuildLayers(in: root, signature: signature)
+    }
+
+    private func updateGeometry(in root: CALayer) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        lastBounds = root.bounds
+        lastCornerRadius = cornerRadius
+        lastInset = inset
+        let bounds = root.bounds.insetBy(dx: inset, dy: inset)
+        guard bounds.width > 2, bounds.height > 2 else { return }
+        let path = CGPath(
+            roundedRect: bounds,
+            cornerWidth: cornerRadius,
+            cornerHeight: cornerRadius,
+            transform: nil
+        )
+        let overscan = max(root.bounds.width, root.bounds.height)
+        let gradientFrame = CGRect(
+            x: (root.bounds.width - overscan * 1.5) / 2,
+            y: (root.bounds.height - overscan * 1.5) / 2,
+            width: overscan * 1.5,
+            height: overscan * 1.5
+        )
+        for entry in glowLayers {
+            entry.container.frame = root.bounds
+            entry.mask.frame = root.bounds
+            entry.mask.path = path
+            entry.gradient.frame = gradientFrame
+            if entry.hasBlur {
+                entry.container.shadowPath = path
+            }
+        }
+        if let sweep = sweepLayer {
+            sweep.base.frame = root.bounds
+            sweep.base.path = path
+            sweep.container.frame = root.bounds
+            sweep.mask.frame = root.bounds
+            sweep.mask.path = path
+            sweep.gradient.frame = gradientFrame
+            sweep.container.shadowPath = path
+        }
+    }
+
+    private func rebuildLayers(in root: CALayer, signature: LayerSignature) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
         root.sublayers?.forEach { $0.removeFromSuperlayer() }
+        glowLayers.removeAll(keepingCapacity: true)
+        sweepLayer = nil
         // Disable implicit bounds/transform animations that read as an inward collapse.
         root.actions = [
             "bounds": NSNull(),
@@ -335,7 +479,14 @@ private final class IntelligenceGlowCAView: NSView {
         root.transform = CATransform3DIdentity
 
         let bounds = root.bounds.insetBy(dx: inset, dy: inset)
-        guard bounds.width > 2, bounds.height > 2 else { return }
+        guard bounds.width > 2, bounds.height > 2 else {
+            builtSignature = nil
+            return
+        }
+        builtSignature = signature
+        lastBounds = root.bounds
+        lastCornerRadius = cornerRadius
+        lastInset = inset
 
         let path = CGPath(
             roundedRect: bounds,
@@ -343,14 +494,13 @@ private final class IntelligenceGlowCAView: NSView {
             cornerHeight: cornerRadius,
             transform: nil
         )
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let speed = max(spec.animationSpeed, 0.15)
 
         if variation.usesGlow {
-            addGlowLayers(root: root, path: path, reduceMotion: reduceMotion, speed: speed)
+            addGlowLayers(root: root, path: path, reduceMotion: signature.reduceMotion, speed: speed)
         }
         if variation.usesSweep {
-            addSweepLayer(root: root, path: path, bounds: bounds, reduceMotion: reduceMotion, speed: speed)
+            addSweepLayer(root: root, path: path, bounds: bounds, reduceMotion: signature.reduceMotion, speed: speed)
         }
     }
 
@@ -430,6 +580,12 @@ private final class IntelligenceGlowCAView: NSView {
             ]
 
             root.addSublayer(container)
+            glowLayers.append(GlowLayerSet(
+                container: container,
+                mask: mask,
+                gradient: gradient,
+                hasBlur: blur > 0
+            ))
         }
     }
 
@@ -507,5 +663,11 @@ private final class IntelligenceGlowCAView: NSView {
         }
 
         root.addSublayer(container)
+        sweepLayer = SweepLayerSet(
+            base: base,
+            container: container,
+            mask: mask,
+            gradient: gradient
+        )
     }
 }

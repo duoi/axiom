@@ -220,6 +220,17 @@ import Testing
     #expect(hud.debugWindow == nil)
 }
 
+@Test @MainActor func closingDebugDisarmsTranscriptWhenTranscriptWindowIsClosed() {
+    let store = EndpointStore.isolated()
+    store.debugToolsEnabled = true
+    let hud = HUDController(store: store)
+    defer { hud.panel.orderOut(nil) }
+    hud.openDebug()
+    #expect(DebugHTTPTranscript.isArmed)
+    hud.debugWindow?.close()
+    #expect(!DebugHTTPTranscript.isArmed)
+}
+
 @Test func debugLaunchFlagIsOffUnlessRequested() {
     #expect(!DebugRouting.enabled(by: ["Axiom"]))
     #expect(!DebugRouting.enabled(by: ["Axiom", "--show"]))

@@ -414,7 +414,7 @@ struct ChatEndpointCatalog: Equatable, Sendable {
     static let cloudPresets: [EndpointPreset] = [
         EndpointPreset(id: "openai", name: "OpenAI", baseURL: "https://api.openai.com/v1", kind: .openaiCompatible, requiresAPIKey: true),
         EndpointPreset(id: "anthropic", name: "Anthropic", baseURL: "https://api.anthropic.com/v1", kind: .anthropic, requiresAPIKey: true),
-        EndpointPreset(id: "chatgpt", name: "ChatGPT", baseURL: "https://chatgpt.com/backend-api/codex", kind: .chatgptSubscription, requiresAPIKey: false),
+        EndpointPreset(id: "chatgpt", name: "ChatGPT", baseURL: ChatGPTAuth.apiBase, kind: .chatgptSubscription, requiresAPIKey: false),
         EndpointPreset(id: "openrouter", name: "OpenRouter", baseURL: "https://openrouter.ai/api/v1", kind: .openaiCompatible, requiresAPIKey: true),
         EndpointPreset(id: "venice", name: "Venice", baseURL: "https://api.venice.ai/api/v1", kind: .openaiCompatible, requiresAPIKey: true),
         EndpointPreset(id: "moonshot", name: "Moonshot AI", baseURL: "https://api.moonshot.ai/v1", kind: .openaiCompatible, requiresAPIKey: true),
@@ -689,6 +689,7 @@ struct ChatEndpointCatalog: Equatable, Sendable {
         )
         if seeded.map(\.id) != ensuringOnDevice(before).map(\.id)
             || seeded.map(\.presetID) != ensuringOnDevice(before).map(\.presetID)
+            || seeded.map(\.completionsURL) != ensuringOnDevice(before).map(\.completionsURL)
         {
             didMigrate = true
         }
@@ -856,6 +857,14 @@ struct ChatEndpointCatalog: Equatable, Sendable {
         if next.id == onDeviceID {
             next.kind = .onDevice
             next.presetID = next.presetID ?? "apple_foundation"
+            return next
+        }
+        if next.kind == .chatgptSubscription || matchesHost(next.completionsURL, ChatGPTAuth.legacyCodexBase) {
+            next.kind = .chatgptSubscription
+            next.presetID = next.presetID ?? "chatgpt"
+            if next.completionsURL.isEmpty || matchesHost(next.completionsURL, ChatGPTAuth.legacyCodexBase) {
+                next.completionsURL = ChatGPTAuth.apiBase
+            }
             return next
         }
         if next.presetID != nil { return next }

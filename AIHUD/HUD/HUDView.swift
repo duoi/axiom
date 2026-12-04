@@ -19,7 +19,7 @@ struct HUDView: View {
         case .capsule:
             capsule
         case .pill(let id):
-            pill(id)
+            HUDPillView(id: id, model: model, store: store)
         }
     }
 
@@ -89,7 +89,7 @@ struct HUDView: View {
         .onChange(of: store.savesHistory) { relayout() }
         .onChange(of: model.displayedCaptureTarget) { relayout() }
         .onChange(of: model.captureArmed) { relayout() }
-        .onChange(of: model.session.preset) { relayout() }
+        .onChange(of: model.pillPreset) { relayout() }
         .onChange(of: store.showsPresetControl) { relayout() }
     }
 
@@ -97,61 +97,6 @@ struct HUDView: View {
     private func relayout() {
         guard !measuresOnly, !isPill else { return }
         model.onLayout()
-    }
-
-    @ViewBuilder
-    private func pill(_ id: HUDPillID) -> some View {
-        Group {
-            switch id {
-            case .preset:
-                presetToggle
-            case .capture:
-                captureControl
-            case .context:
-                contextButton(showsLabel: true)
-            case .contextIcon:
-                contextButton(showsLabel: false)
-            case .shortcut:
-                Group {
-                    if store.savesHistory {
-                        historyGhostButton
-                    } else {
-                        Text(shortcutLabel)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .help("Show or hide the card. \(shortcutKeys(.hideCard)) hides it.")
-                    }
-                }
-                .animation(pillMotion ? .easeInOut(duration: 0.08) : nil, value: store.savesHistory)
-            case .mic:
-                micButton
-            case .send:
-                sendControl(symbol: "arrow.up", orbChoice: preview.cardOrb)
-            }
-        }
-        .padding(.horizontal, id.isCircle ? 0 : 16)
-        .frame(
-            minWidth: id.isCircle ? HUDSplitChromeLayout.pillHeight : nil,
-            maxWidth: id.isCircle ? HUDSplitChromeLayout.pillHeight : nil
-        )
-        .frame(height: HUDSplitChromeLayout.pillHeight)
-        .background {
-            // A pill is already its own bubble, so the selection fills all of it.
-            if pillHighlighted(id) {
-                HUDSelectionFill()
-            }
-        }
-        .animation(pillMotion ? .easeInOut(duration: 0.16) : nil, value: pillHighlighted(id))
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private func pillHighlighted(_ id: HUDPillID) -> Bool {
-        switch id {
-        case .preset: model.session.preset == .agent
-        case .capture: model.captureArmed
-        default: false
-        }
     }
 
     private var isPill: Bool {
@@ -212,7 +157,7 @@ struct HUDView: View {
                     : String(localized: "Ask anything..."),
                 multiline: model.displayedMultiline,
                 isEditable: PromptInFlightPolicy.isEditable(phase: model.session.phase),
-                showsInFlightShimmer: showsInFlightShimmer,
+                showsInFlightShimmer: !measuresOnly && showsInFlightShimmer,
                 onSubmit: { model.submit() },
                 onReady: { editor in
                     guard !measuresOnly else { return }
@@ -339,7 +284,7 @@ struct HUDView: View {
 
     private var compactAnswer: some View {
         let text = model.session.displayAnswer
-        let lines = HUDLayout.wrappedReplyLines(text)
+        let lines = model.wrappedDisplayAnswerLines
         let bodyHeight = HUDLayout.replyBodyHeight(lines: lines)
         return Group {
             if model.session.phase == .waiting, text.isEmpty, !showsToolStatus {
@@ -347,7 +292,7 @@ struct HUDView: View {
             } else if lines > HUDLayout.replyMaxLines {
                 VStack(alignment: .leading, spacing: 6) {
                     middleScroll(height: bodyHeight) {
-                        compactReplyText(text)
+                        compactReplyText
                     }
                     if showsToolStatus {
                         toolStatus
@@ -359,7 +304,7 @@ struct HUDView: View {
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     if !text.isEmpty {
-                        compactReplyText(text)
+                        compactReplyText
                             .frame(height: bodyHeight, alignment: .top)
                     }
                     if showsToolStatus {
@@ -397,8 +342,8 @@ struct HUDView: View {
         }
     }
 
-    private func compactReplyText(_ text: String) -> some View {
-        Text(HUDLayout.styledReply(text))
+    private var compactReplyText: some View {
+        Text(model.styledDisplayAnswer)
             .foregroundStyle(.primary)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -443,7 +388,7 @@ struct HUDView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                ForEach(row.chipNames, id: \.self) { name in
+                ForEach(Array(row.chipNames.enumerated()), id: \.offset) { _, name in
                     Text(name)
                         .font(.caption)
                         .foregroundStyle(.tertiary)
@@ -501,17 +446,19 @@ struct HUDView: View {
     }
 
     private func sendControl(symbol: String, orbChoice: ThinkingOrbChoice) -> some View {
-        let showsOrb = ReplyWaitingChrome.showsComposingOrb(
-            phase: model.session.phase,
-            answer: model.session.displayAnswer
-        )
-        let symbolName = model.session.showsStop ? "stop.fill" : symbol
-        let canPress = model.session.canSend || model.captureArmed || model.session.showsStop
+        let showsOrb = model.pillShowsComposingOrb
+        let symbolName = model.pillShowsStop ? "stop.fill" : symbol
+        let canPress = model.pillCanPressSend
         return Button(action: model.submitOrStop) {
             ZStack {
                 if showsOrb {
-                    AnimatedThinkingOrb(choice: orbChoice)
-                        .transition(.opacity)
+                    if measuresOnly {
+                        Color.clear
+                            .frame(width: HUDMetrics.controlSize, height: HUDMetrics.controlSize)
+                    } else {
+                        AnimatedThinkingOrb(choice: orbChoice)
+                            .transition(.opacity)
+                    }
                 } else {
                     Image(systemName: symbolName)
                         .font(.system(size: 15, weight: .medium))
@@ -525,7 +472,7 @@ struct HUDView: View {
         .contentShape(Rectangle())
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
-        .help(model.session.showsStop
+        .help(model.pillShowsStop
               ? String(localized: "Stop")
               : String(localized: "Send. \(shortcutKeys(.send))"))
         .opacity(canPress ? 0.9 : 0.35)
@@ -549,7 +496,8 @@ struct HUDView: View {
     }
 
     private var presetToggle: some View {
-        Button(action: togglePreset) {
+        let preset = model.pillPreset
+        return Button(action: togglePreset) {
             ZStack(alignment: .leading) {
                 HStack(spacing: 6) {
                     Image(systemName: Preset.agent.symbolName)
@@ -557,20 +505,20 @@ struct HUDView: View {
                 }
                 .hidden()
                 HStack(spacing: 6) {
-                    Image(systemName: model.session.preset.symbolName)
+                    Image(systemName: preset.symbolName)
                         .contentTransition(symbolReplace)
-                    Text(model.session.preset.title)
+                    Text(preset.title)
                         .contentTransition(pillMotion ? .opacity : .identity)
                 }
             }
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(.secondary)
-            .animation(pillMotion ? .easeInOut(duration: 0.16) : nil, value: model.session.preset)
-            .hudCapsule(highlighted: model.session.preset == .agent && !isPill)
+            .animation(pillMotion ? .easeInOut(duration: 0.16) : nil, value: preset)
+            .hudCapsule(highlighted: preset == .agent && !isPill)
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .help(model.session.preset == .agent
+        .help(preset == .agent
               ? String(localized: "Agent can use tools. \(shortcutKeys(.cyclePreset)) switches to Ask.")
               : String(localized: "Ask answers without tools. \(shortcutKeys(.cyclePreset)) switches to Agent."))
     }
@@ -703,7 +651,9 @@ struct HUDView: View {
         }
         reasoning.submenu = reasoningMenu
         menu.addItem(reasoning)
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: 0), in: view)
+        withExtendedLifetime((proxy, reasoningProxy)) {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: 0), in: view)
+        }
     }
 
     private func popCaptureMenu() {
@@ -720,7 +670,9 @@ struct HUDView: View {
             item.state = target == model.displayedCaptureTarget ? .on : .off
             menu.addItem(item)
         }
-        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        withExtendedLifetime(proxy) {
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
     }
 
     private var historyGhostButton: some View {
@@ -773,14 +725,299 @@ struct HUDView: View {
     }
 }
 
+/// Lightweight view for floating New UI pills so each pill host avoids carrying the full HUDView graph.
+struct HUDPillView: View {
+    let id: HUDPillID
+    @Bindable var model: HUDModel
+    var store: EndpointStore
+
+    var body: some View {
+        Group {
+            switch id {
+            case .preset:
+                presetToggle
+            case .capture:
+                captureControl
+            case .context:
+                contextButton(showsLabel: true)
+            case .contextIcon:
+                contextButton(showsLabel: false)
+            case .shortcut:
+                shortcutPill
+            case .mic:
+                micButton
+            case .send:
+                SendPillContent(model: model, pillMotion: pillMotion)
+            }
+        }
+        .padding(.horizontal, id.isCircle ? 0 : 16)
+        .frame(
+            minWidth: id.isCircle ? HUDSplitChromeLayout.pillHeight : nil,
+            maxWidth: id.isCircle ? HUDSplitChromeLayout.pillHeight : nil
+        )
+        .frame(height: HUDSplitChromeLayout.pillHeight)
+        .background {
+            if pillHighlighted {
+                HUDSelectionFill()
+            }
+        }
+        .animation(pillMotion ? .easeInOut(duration: 0.16) : nil, value: pillHighlighted)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var pillHighlighted: Bool {
+        switch id {
+        case .preset: model.pillPreset == .agent
+        case .capture: model.captureArmed
+        default: false
+        }
+    }
+
+    private var pillMotion: Bool {
+        !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private var symbolReplace: ContentTransition {
+        pillMotion ? .symbolEffect(.replace) : .identity
+    }
+
+    private var presetToggle: some View {
+        let preset = model.pillPreset
+        return Button {
+            model.setPreset(preset == .agent ? .ask : .agent)
+        } label: {
+            ZStack(alignment: .leading) {
+                HStack(spacing: 6) {
+                    Image(systemName: Preset.agent.symbolName)
+                    Text(Preset.agent.title)
+                }
+                .hidden()
+                HStack(spacing: 6) {
+                    Image(systemName: preset.symbolName)
+                        .contentTransition(symbolReplace)
+                    Text(preset.title)
+                        .contentTransition(pillMotion ? .opacity : .identity)
+                }
+            }
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.secondary)
+            .animation(pillMotion ? .easeInOut(duration: 0.16) : nil, value: preset)
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(preset == .agent
+              ? String(localized: "Agent can use tools. \(CardShortcutBindings.label(for: .cyclePreset)) switches to Ask.")
+              : String(localized: "Ask answers without tools. \(CardShortcutBindings.label(for: .cyclePreset)) switches to Agent."))
+    }
+
+    private var captureControl: some View {
+        let tint = model.captureArmed ? Color.primary : Color.secondary
+        let target = model.displayedCaptureTarget
+        return ZStack {
+            ForEach(CaptureTarget.allCases) { item in
+                HStack(spacing: 6) {
+                    Image(systemName: item.symbolName)
+                    Text(item.title)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+            }
+            .hidden()
+        }
+        .overlay {
+            HStack(spacing: 0) {
+                Button(action: model.toggleCapture) {
+                    HStack(spacing: 6) {
+                        Image(systemName: target.symbolName)
+                            .contentTransition(symbolReplace)
+                        Text(target.title)
+                            .contentTransition(pillMotion ? .opacity : .identity)
+                    }
+                    .animation(pillMotion ? .easeInOut(duration: 0.12) : nil, value: target)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(captureHelp)
+                Spacer(minLength: 6)
+                Button(action: popCaptureMenu) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Choose Screen or Window")
+            }
+        }
+        .font(.system(size: 13, weight: .medium))
+        .foregroundStyle(tint)
+        .fixedSize()
+    }
+
+    private var captureHelp: String {
+        let window = model.displayedCaptureTarget == .window
+        let keys = CardShortcutBindings.label(for: .cycleCapture)
+        if model.captureArmed {
+            return window
+                ? String(localized: "The next send includes the front window. \(keys)")
+                : String(localized: "The next send includes the display. \(keys)")
+        }
+        return window
+            ? String(localized: "Include the front window on the next send. \(keys)")
+            : String(localized: "Include the display on the next send. \(keys)")
+    }
+
+    private func popCaptureMenu() {
+        let proxy = CaptureMenuProxy { model.setCaptureTarget($0) }
+        let menu = NSMenu()
+        for target in CaptureTarget.allCases {
+            let item = NSMenuItem(
+                title: target.title,
+                action: #selector(CaptureMenuProxy.pick(_:)),
+                keyEquivalent: ""
+            )
+            item.target = proxy
+            item.representedObject = target.rawValue
+            item.state = target == model.displayedCaptureTarget ? .on : .off
+            menu.addItem(item)
+        }
+        withExtendedLifetime(proxy) {
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
+    }
+
+    private func contextButton(showsLabel: Bool) -> some View {
+        Button(action: model.addContext) {
+            HStack(spacing: 6) {
+                Image(systemName: "paperclip")
+                if showsLabel {
+                    Text("Add context")
+                }
+            }
+            .font(.system(size: 13))
+            .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .help("Attach a file. Up to 4 files, 4 MB each. \(CardShortcutBindings.label(for: .addContext))")
+        .accessibilityLabel("Add context")
+    }
+
+    private var shortcutPill: some View {
+        Group {
+            if store.savesHistory {
+                Button(action: model.toggleHistoryExclusion) {
+                    Image("Incognito")
+                        .resizable()
+                        .renderingMode(.template)
+                        .scaledToFit()
+                        .frame(width: 15, height: 15)
+                        .foregroundStyle(model.historyExcluded ? Color.primary : Color.secondary)
+                        .animation(pillMotion ? .easeInOut(duration: 0.16) : nil, value: model.historyExcluded)
+                        .frame(width: HUDMetrics.controlSize, height: HUDMetrics.controlSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(model.historyExcluded
+                      ? String(localized: "This chat is not saved. \(CardShortcutBindings.label(for: .toggleIncognito)) saves it.")
+                      : String(localized: "This chat is saved. \(CardShortcutBindings.label(for: .toggleIncognito)) skips it."))
+                .accessibilityLabel(model.historyExcluded
+                    ? String(localized: "Recording off")
+                    : String(localized: "Recording on"))
+            } else {
+                Text(KeyboardShortcuts.Shortcut(name: .toggleHUD)?.description ?? "⌃⌥K")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .help("Show or hide the card. \(CardShortcutBindings.label(for: .hideCard)) hides it.")
+            }
+        }
+        .animation(pillMotion ? .easeInOut(duration: 0.08) : nil, value: store.savesHistory)
+    }
+
+    private var micButton: some View {
+        Button(action: model.toggleDictation) {
+            Image(systemName: model.dictating ? "waveform" : "mic")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(model.dictating ? Color.orange : Color.secondary)
+                .contentTransition(symbolReplace)
+                .symbolEffect(.variableColor.iterative, isActive: model.dictating)
+                .animation(pillMotion ? .easeInOut(duration: 0.16) : nil, value: model.dictating)
+                .frame(width: HUDMetrics.controlSize, height: HUDMetrics.controlSize)
+        }
+        .buttonStyle(.plain)
+        .help(model.dictating
+              ? String(localized: "Stop dictation. \(CardShortcutBindings.label(for: .toggleDictation))")
+              : String(localized: "Dictate into the prompt. \(CardShortcutBindings.label(for: .toggleDictation))"))
+    }
+}
+
+private struct SendPillContent: View {
+    @Bindable var model: HUDModel
+    let pillMotion: Bool
+    @Bindable private var preview = DebugPreviewStore.shared
+
+    var body: some View {
+        let showsOrb = model.pillShowsComposingOrb
+        let symbolName = model.pillShowsStop ? "stop.fill" : "arrow.up"
+        let canPress = model.pillCanPressSend
+        Button(action: model.submitOrStop) {
+            ZStack {
+                if showsOrb {
+                    AnimatedThinkingOrb(choice: preview.cardOrb)
+                        .transition(.opacity)
+                } else {
+                    Image(systemName: symbolName)
+                        .font(.system(size: 15, weight: .medium))
+                        .contentTransition(pillMotion ? .symbolEffect(.replace) : .identity)
+                        .transition(.opacity)
+                }
+            }
+            .animation(pillMotion ? .easeInOut(duration: 0.12) : nil, value: showsOrb)
+        }
+        .frame(width: HUDMetrics.controlSize, height: HUDMetrics.controlSize)
+        .contentShape(Rectangle())
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .help(model.pillShowsStop
+              ? String(localized: "Stop")
+              : String(localized: "Send. \(CardShortcutBindings.label(for: .send))"))
+        .opacity(canPress ? 0.9 : 0.35)
+        .disabled(!canPress)
+    }
+}
+
 private struct ReplyScroll<Content: View>: View {
+    private enum ScrollerState {
+        case hidden
+        case userScrolling
+        case coolingDown(Task<Void, Never>)
+
+        var isUserScrolling: Bool {
+            if case .userScrolling = self { return true }
+            return false
+        }
+
+        var isVisible: Bool {
+            switch self {
+            case .hidden: false
+            case .userScrolling, .coolingDown: true
+            }
+        }
+    }
+
     var height: CGFloat
     @Binding var stickToBottom: Bool
     @Binding var scrollerVisible: Bool
     @ViewBuilder var content: Content
     @State private var fade = HUDLayout.ScrollFadeEdges.none
-    @State private var hideTask: Task<Void, Never>?
-    @State private var userScrolling = false
+    @State private var scrollerState: ScrollerState = .hidden
+
+    private func setScrollerState(_ next: ScrollerState) {
+        if case .coolingDown(let task) = scrollerState {
+            task.cancel()
+        }
+        scrollerState = next
+        scrollerVisible = next.isVisible
+    }
 
     var body: some View {
         Color.clear
@@ -804,23 +1041,20 @@ private struct ReplyScroll<Content: View>: View {
                     default:
                         live = false
                     }
-                    userScrolling = live
                     if live {
-                        hideTask?.cancel()
-                        scrollerVisible = true
-                    } else if scrollerVisible {
-                        hideTask?.cancel()
-                        hideTask = Task { @MainActor in
+                        setScrollerState(.userScrolling)
+                    } else if scrollerState.isVisible {
+                        let task = Task { @MainActor in
                             let delay = UInt64(HUDLayout.scrollerHideDelay * 1_000_000_000)
                             try? await Task.sleep(nanoseconds: delay)
                             guard !Task.isCancelled else { return }
-                            scrollerVisible = false
+                            setScrollerState(.hidden)
                         }
+                        setScrollerState(.coolingDown(task))
                     }
                 }
                 .onDisappear {
-                    hideTask?.cancel()
-                    scrollerVisible = false
+                    setScrollerState(.hidden)
                 }
                 .mask {
                     fadeMask
@@ -846,7 +1080,7 @@ private struct ReplyScroll<Content: View>: View {
                         following: stickToBottom,
                         fits: next.fits,
                         atBottom: next.atBottom,
-                        userScrolling: userScrolling
+                        userScrolling: scrollerState.isUserScrolling
                     )
                 }
             }
@@ -894,11 +1128,34 @@ private struct OverlayScrollerInstaller: NSViewRepresentable {
     }
 
     final class Probe: NSView {
+        private enum ScrollerFadeState {
+            case uninitialized
+            case settled(visible: Bool)
+            case fading(toVisible: Bool, token: Int)
+        }
+
+        private enum PinState {
+            case ready
+            case gliding(targetY: CGFloat)
+            case userDragging
+            case heldAfterScroll
+
+            var allowsPin: Bool {
+                switch self {
+                case .ready, .gliding: true
+                case .userDragging, .heldAfterScroll: false
+                }
+            }
+        }
+
         var active = false
         var pinToBottom = false
         private var configured = false
-        private var applied: Bool?
-        private var fading = false
+        private var scrollerFade: ScrollerFadeState = .uninitialized
+        private var nextFadeToken = 0
+        private var pinState: PinState = .ready
+        private var pinning = false
+        private weak var observedScroll: NSScrollView?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -929,37 +1186,49 @@ private struct OverlayScrollerInstaller: NSViewRepresentable {
             if let scroller = scroll.verticalScroller {
                 scroller.isHidden = false
                 let target: CGFloat = active ? 1 : 0
-                if applied == nil {
+                switch scrollerFade {
+                case .uninitialized:
                     scroller.alphaValue = target
-                    applied = active
-                } else if applied != active {
-                    applied = active
-                    fading = true
-                    NSAnimationContext.runAnimationGroup({ context in
-                        context.duration = HUDLayout.scrollerFadeDuration
-                        context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                        scroller.animator().alphaValue = target
-                    }, completionHandler: { [weak self] in
-                        self?.fading = false
+                    scrollerFade = .settled(visible: active)
+                case .settled(let visible) where visible != active:
+                    fadeScroller(scroller, toVisible: active)
+                case .fading(let toVisible, _) where toVisible != active:
+                    fadeScroller(scroller, toVisible: active)
+                case .settled:
+                    if abs(scroller.alphaValue - target) > 0.02 {
                         scroller.alphaValue = target
-                    })
-                } else if !fading, abs(scroller.alphaValue - target) > 0.02 {
-                    scroller.alphaValue = target
+                    }
+                case .fading:
+                    break
                 }
             }
-            if pinToBottom, !suppressPin {
+            if pinToBottom, pinState.allowsPin {
                 pinBottom(scroll)
             }
         }
 
-        private var pinning = false
-        private var suppressPin = false
-        private var userDragging = false
-        private weak var observedScroll: NSScrollView?
+        private func fadeScroller(_ scroller: NSScroller, toVisible: Bool) {
+            nextFadeToken += 1
+            let token = nextFadeToken
+            let target: CGFloat = toVisible ? 1 : 0
+            scrollerFade = .fading(toVisible: toVisible, token: token)
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = HUDLayout.scrollerFadeDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                scroller.animator().alphaValue = target
+            }, completionHandler: { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, case .fading(_, let current) = self.scrollerFade, current == token else { return }
+                    self.scrollerFade = .settled(visible: toVisible)
+                    scroller.alphaValue = target
+                }
+            })
+        }
 
         func releasePinHold() {
-            guard !userDragging else { return }
-            suppressPin = false
+            if case .heldAfterScroll = pinState {
+                pinState = .ready
+            }
         }
 
         private func observe(_ scroll: NSScrollView) {
@@ -983,21 +1252,21 @@ private struct OverlayScrollerInstaller: NSViewRepresentable {
         }
 
         @objc private func liveScrollStarted(_ note: Notification) {
-            userDragging = true
-            suppressPin = true
+            pinState = .userDragging
         }
 
         @objc private func liveScrollEnded(_ note: Notification) {
-            userDragging = false
             guard let scroll = note.object as? NSScrollView else {
-                suppressPin = false
+                pinState = .ready
                 return
             }
             if clipIsAtBottom(scroll) {
-                suppressPin = false
+                pinState = .ready
                 if pinToBottom {
                     pinBottom(scroll)
                 }
+            } else {
+                pinState = .heldAfterScroll
             }
         }
 
@@ -1013,30 +1282,35 @@ private struct OverlayScrollerInstaller: NSViewRepresentable {
             let overflow = document.bounds.height - clip.bounds.height
             guard overflow > 1 else { return }
             let y = clip.isFlipped ? overflow : 0
-            guard abs(clip.bounds.origin.y - y) > 1, glideTarget != y else { return }
+            if case .gliding(let currentTarget) = pinState, currentTarget == y {
+                return
+            }
+            guard abs(clip.bounds.origin.y - y) > 1 else { return }
             let target = NSPoint(x: clip.bounds.origin.x, y: y)
             let duration = HUDFrameMotion.duration(
                 reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             )
             // Glide a streamed line or two; jump when the reply first turns into a scroll view.
             guard duration > 0, abs(clip.bounds.origin.y - y) < clip.bounds.height / 2 else {
-                glideTarget = nil
+                pinState = .ready
                 clip.scroll(to: target)
                 scroll.reflectScrolledClipView(clip)
                 return
             }
-            glideTarget = y
+            pinState = .gliding(targetY: y)
             NSAnimationContext.runAnimationGroup({ context in
                 context.duration = duration
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 clip.animator().setBoundsOrigin(target)
             }, completionHandler: { [weak self] in
-                if self?.glideTarget == y { self?.glideTarget = nil }
-                scroll.reflectScrolledClipView(clip)
+                MainActor.assumeIsolated {
+                    if let self, case .gliding(let activeTarget) = self.pinState, activeTarget == y {
+                        self.pinState = .ready
+                    }
+                    scroll.reflectScrolledClipView(clip)
+                }
             })
         }
-
-        private var glideTarget: CGFloat?
 
         private func clipIsAtBottom(_ scroll: NSScrollView) -> Bool {
             guard let document = scroll.documentView else { return true }

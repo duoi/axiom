@@ -363,7 +363,6 @@ func greet() {
             if !next.session.chips.contains(where: { $0.name == chipName }) {
                 next.session.chips.append(Chip(id: UUID(), name: chipName, payload: .text("Sample context")))
             }
-            next.session.errorMessage = nil
             if case .failed = next.session.phase {
                 next.session.phase = .composing
             }
@@ -568,7 +567,6 @@ func greet() {
     private static func failed(_ message: String) -> Session {
         var session = Session()
         session.draft = draft
-        session.errorMessage = message
         session.phase = .failed(message)
         return session
     }

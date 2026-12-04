@@ -52,13 +52,15 @@ enum VoiceParser {
         var remainder: String
     }
 
+    private static let wakeRegex = try! NSRegularExpression(
+        pattern: "^(?:hey\\s+)?axiom\\b",
+        options: [.caseInsensitive]
+    )
+
     static func wake(in finalized: String) -> Wake? {
         let trimmed = finalized.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let regex = try? NSRegularExpression(pattern: "^(?:hey\\s+)?axiom\\b", options: [.caseInsensitive]) else {
-            return nil
-        }
         let full = NSRange(trimmed.startIndex..., in: trimmed)
-        guard let match = regex.firstMatch(in: trimmed, options: [], range: full),
+        guard let match = wakeRegex.firstMatch(in: trimmed, options: [], range: full),
               let matched = Range(match.range, in: trimmed)
         else {
             return nil

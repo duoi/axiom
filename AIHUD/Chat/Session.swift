@@ -40,17 +40,37 @@ You are a helpful AI assistant inside a HUD on a MacOS machine. Assist users wit
         defaults.set(displayed(value), forKey: globalKey)
     }
 
+    private final class DateFormatterCache: @unchecked Sendable {
+        let lock = NSLock()
+        var formatter: DateFormatter?
+        var localeID = ""
+        var timeZoneID = ""
+
+        func format(_ date: Date, locale: Locale, timeZone: TimeZone) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            if formatter == nil || localeID != locale.identifier || timeZoneID != timeZone.identifier {
+                let created = DateFormatter()
+                created.locale = locale
+                created.timeZone = timeZone
+                created.dateStyle = .medium
+                created.timeStyle = .short
+                formatter = created
+                localeID = locale.identifier
+                timeZoneID = timeZone.identifier
+            }
+            return formatter!.string(from: date)
+        }
+    }
+
+    private static let dateFormatterCache = DateFormatterCache()
+
     static func formattedDateTime(
         _ date: Date,
         locale: Locale = .current,
         timeZone: TimeZone = .current
     ) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.timeZone = timeZone
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+        dateFormatterCache.format(date, locale: locale, timeZone: timeZone)
     }
 
     static func resolve(
@@ -221,19 +241,29 @@ enum SendOutcome: Equatable, Sendable {
 }
 
 struct Session: Equatable, Sendable {
+    private struct InFlightSnapshot: Equatable, Sendable {
+        var draft: String
+        var chips: [Chip]
+    }
+
     var preset: Preset = .ask
     var draft: String = ""
     var chips: [Chip] = []
     var turns: [Turn] = []
     var phase: Phase = .composing
     var displayAnswer: String = ""
-    var errorMessage: String?
     var startedAt: Date?
     /// Stable id for one HUD conversation (show until dismiss). History upserts on this.
     var historyID: UUID?
-    private var sentDraft = ""
-    private var sentChips: [Chip] = []
+    private var inFlight: InFlightSnapshot?
     private var activeSystemPrompt = ""
+
+    var errorMessage: String? {
+        if case .failed(let message) = phase {
+            return message
+        }
+        return nil
+    }
 
     var showsStop: Bool {
         phase == .waiting || phase == .streaming
@@ -271,8 +301,7 @@ struct Session: Equatable, Sendable {
         }
         guard !trimmed.isEmpty || !turnChips.isEmpty else { return .ignored }
         activeSystemPrompt = systemPrompt
-        sentDraft = draft
-        sentChips = chips
+        inFlight = InFlightSnapshot(draft: draft, chips: chips)
         if startedAt == nil {
             startedAt = Date()
         }
@@ -280,10 +309,9 @@ struct Session: Equatable, Sendable {
             historyID = UUID()
         }
         turns.append(Turn(role: .user, text: trimmed, chips: turnChips))
-        draft = PromptInFlightPolicy.promptDraft(whileSending: sentDraft)
+        draft = PromptInFlightPolicy.promptDraft(whileSending: inFlight?.draft ?? "")
         chips = []
         displayAnswer = ""
-        errorMessage = nil
         phase = .waiting
         return .request(outboundMessages())
     }
@@ -299,6 +327,7 @@ struct Session: Equatable, Sendable {
         guard phase == .waiting || phase == .streaming else { return }
         turns.append(Turn(role: .assistant, text: displayAnswer, chips: []))
         draft = PromptInFlightPolicy.promptDraftAfterSuccess()
+        inFlight = nil
         phase = .finished
     }
 
@@ -309,12 +338,14 @@ struct Session: Equatable, Sendable {
             if turns.last?.role == .user {
                 turns.removeLast()
             }
-            draft = PromptInFlightPolicy.promptDraft(whileSending: sentDraft)
-            chips = sentChips
+            draft = PromptInFlightPolicy.promptDraft(whileSending: inFlight?.draft ?? "")
+            chips = inFlight?.chips ?? []
+            inFlight = nil
             phase = .composing
         } else {
             turns.append(Turn(role: .assistant, text: displayAnswer, chips: []))
             draft = PromptInFlightPolicy.promptDraftAfterSuccess()
+            inFlight = nil
             phase = .finished
         }
     }
@@ -324,10 +355,10 @@ struct Session: Equatable, Sendable {
         if turns.last?.role == .user {
             turns.removeLast()
         }
-        draft = PromptInFlightPolicy.promptDraftAfterFailure(submitted: sentDraft)
-        chips = sentChips
+        draft = PromptInFlightPolicy.promptDraftAfterFailure(submitted: inFlight?.draft ?? "")
+        chips = inFlight?.chips ?? []
+        inFlight = nil
         displayAnswer = ""
-        errorMessage = message
         phase = .failed(message)
     }
 
@@ -336,13 +367,13 @@ struct Session: Equatable, Sendable {
         if clickOutside && phase == .finished {
             return false
         }
-        if phase == .waiting || phase == .streaming {
-            draft = sentDraft
-            chips = sentChips
+        if phase == .waiting || phase == .streaming, let snapshot = inFlight {
+            draft = snapshot.draft
+            chips = snapshot.chips
         }
+        inFlight = nil
         turns = []
         displayAnswer = ""
-        errorMessage = nil
         startedAt = nil
         historyID = nil
         phase = .composing

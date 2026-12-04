@@ -61,18 +61,23 @@ enum ModelList {
     }
 
     static func parseChatGPT(_ data: Data) -> [String] {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rows = object["models"] as? [[String: Any]]
-        else {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return []
         }
-        return rows.compactMap { row in
-            guard let slug = row["slug"] as? String, !slug.isEmpty else { return nil }
-            if let visibility = row["visibility"] as? String, visibility == "hide" {
-                return nil
+        if let rows = object["models"] as? [[String: Any]] {
+            let slugs: [String] = rows.compactMap { row in
+                guard let slug = row["slug"] as? String, !slug.isEmpty else { return nil }
+                if let visibility = row["visibility"] as? String, visibility != "list" {
+                    return nil
+                }
+                return slug
             }
-            return slug
+            return sortByRecency(slugs.filter { !shouldIgnoreOpenAI($0) })
         }
+        if object["data"] is [[String: Any]] {
+            return parseOpenAI(data)
+        }
+        return []
     }
 
     static func selectModel(saved: String, models: [String]) -> String {
@@ -106,12 +111,121 @@ enum ModelList {
         shouldIgnoreCommonKeywords(id) || isOldModel(id)
     }
 
+    private static let dottedProviders: Set<String> = [
+        "ai21", "amazon", "anthropic", "cohere", "deepseek", "google", "meta",
+        "minimax", "mistral", "moonshot", "nvidia", "openai", "qwen",
+        "stability", "twelvelabs", "writer", "xai", "zai"
+    ]
+
+    private static let ignoredKeywords = [
+        "embed", "sora", "tts", "whisper", "dall-e", "audio", "image", "imagine",
+        "veo", "lyria", "computer", "robotics", "realtime", "-live", "voice",
+        "moderation", "codex", "transcribe", "translate", "search-api",
+        "search-preview", "deep-research", "antigravity", "cyber", "daybreak"
+    ]
+
+    private static func compileRegexes(_ patterns: [String]) -> [NSRegularExpression] {
+        patterns.compactMap { try? NSRegularExpression(pattern: $0) }
+    }
+
+    private static func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+
+    private static let dateSnapshotRegexes = compileRegexes([
+        #"-\d{4}-\d{2}-\d{2}"#,
+        #"-\d{8}$"#,
+        #"-20\d{2}$"#,
+    ])
+
+    private static let nonChatRegexes = compileRegexes([
+        #"^o\d"#,
+        #"^gpt-4o-"#,
+        #"^gpt-4\.1"#,
+        #"^nano-banana"#,
+        #"^grok-(?:build|code-fast)"#,
+    ])
+
+    private static let oldNameRegexes = compileRegexes([
+        #"^gpt-3\.5"#,
+        #"^gpt-4"#,
+        #"^gpt-5($|-)"#,
+        #"^gpt-5\.[1-3]($|-)"#,
+        #"^(davinci|babbage|curie|ada)(-|$)"#,
+        #"^gemini-(1|2)(\.|-)"#,
+        #"^gemini-3-"#,
+        #"^(open-)?mistral-(7b|nemo)(-|$)"#,
+        #"^open-mixtral"#,
+        #"^mistral-large-(24|240|241|2502|2508)"#,
+        #"^mistral-medium-(2505|2508|3[.-]1)($|-)"#,
+        #"^mistral-small-(3|2503|2506)($|-)"#,
+        #"^magistral-(small|medium)-\d{4}($|-)"#,
+        #"^devstral-"#,
+        #"^(pixtral|voxtral-mini-2507|mistral-saba|codestral-2501)"#,
+        #"^ministral-(3b|8b)-24"#,
+        #"^grok-[23]($|-)"#,
+        #"^grok-4($|-)"#,
+        #"^deepseek-(chat|reasoner)$"#,
+        #"^deepseek-(v3|r1)"#,
+        #"^(kimi-latest|kimi-thinking-preview|moonshot-v1)"#,
+        #"^kimi-k2($|-|[.p]5($|-))"#,
+        #"^glm-4"#,
+        #"^glm-5($|-|[.p]1($|-))"#,
+        #"^command-r(-plus)?(-|$)"#,
+        #"^command(-light)?$"#,
+        #"^c4ai-aya"#,
+        #"^llama-?3[.-]"#,
+        #"^llama-?4-"#,
+        #"^llama-guard"#,
+        #"^qwen-(3|max|plus|flash|turbo)"#,
+        #"^qwen(2|3-)"#,
+        #"^(qwq|qvq)-"#,
+    ])
+
+    private static let claudeLegacyRegex = try! NSRegularExpression(pattern: #"^claude-(2|3|instant)"#)
+    private static let claudeOpus4Regex = try! NSRegularExpression(pattern: #"^claude-opus-4($|-)"#)
+    private static let claudeOpus48Regex = try! NSRegularExpression(pattern: #"^claude-opus-4-8($|-)"#)
+    private static let claudeSonnet4Regex = try! NSRegularExpression(pattern: #"^claude-sonnet-4($|-)"#)
+    private static let claudeHaiku4Regex = try! NSRegularExpression(pattern: #"^claude-haiku-4($|-)"#)
+    private static let claudeHaiku45Regex = try! NSRegularExpression(pattern: #"^claude-haiku-4-5($|-)"#)
+
+    private static let recencyRegexes = compileRegexes([
+        #"(?:^|/)gpt-5\.6(?:-sol)?$"#,
+        #"(?:^|/)gpt-5\.6-terra$"#,
+        #"(?:^|/)gpt-5\.6-luna$"#,
+        #"(?:^|/)gpt-5\.5$"#,
+        #"(?:^|/)chat-latest$"#,
+        #"(?:^|/)claude-fable-5[-.]1$"#,
+        #"(?:^|/)claude-opus-5$"#,
+        #"(?:^|/)claude-sonnet-(?:5|latest)$"#,
+        #"(?:^|/)claude-fable-5$"#,
+        #"(?:^|/)gpt-5\.4$"#,
+        #"(?:^|/)gpt-5\.4-mini$"#,
+        #"(?:^|/)gpt-5\.4-nano$"#,
+        #"(?:^|/)claude-opus-4[-.]8$"#,
+        #"(?:^|/)claude-haiku-4[-.]5(?:-\d{8})?$"#,
+        #"(?:^|/)gemini-3\.8-flash$"#,
+        #"(?:^|/)gemini-3\.7-flash$"#,
+        #"(?:^|/)gemini-3\.6-flash$"#,
+        #"(?:^|/)gemini-3\.5-flash-lite$"#,
+        #"(?:^|/)gemini-3\.1-pro-preview$"#,
+        #"(?:^|/)gemini-3\.5-flash$"#,
+        #"(?:^|/)gemini-3\.1-flash-lite$"#,
+        #"(?:^|/)grok-4\.6$"#,
+        #"(?:^|/)grok-4\.5$"#,
+        #"(?:^|/)grok-4\.3$"#,
+        #"(?:^|/)mistral-medium-(?:3[-.]5|2604)"#,
+        #"(?:^|/)(?:mistral-small-4|mistral-small-latest|mistral-small-2603)"#,
+        #"(?:^|/)(?:mistral-large-3|mistral-large-2512)"#,
+        #"(?:^|/)ministral-(?:3|14b-2512|8b-2512|3b-2512)"#,
+        #"(?:^|/)kimi-k3$"#,
+        #"(?:^|/)deepseek-v4-(?:pro|flash)$"#,
+        #"(?:^|/)glm-5\.3$"#,
+        #"(?:^|/)muse-spark-1\.3$"#,
+    ])
+
     static func modelName(_ id: String) -> String {
-        let dottedProviders: Set<String> = [
-            "ai21", "amazon", "anthropic", "cohere", "deepseek", "google", "meta",
-            "minimax", "mistral", "moonshot", "nvidia", "openai", "qwen",
-            "stability", "twelvelabs", "writer", "xai", "zai"
-        ]
         let name = id.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "~"))
             .lowercased()
@@ -128,137 +242,51 @@ enum ModelList {
     }
 
     static func shouldIgnoreCommonKeywords(_ id: String) -> Bool {
-        let keywords = [
-            "embed", "sora", "tts", "whisper", "dall-e", "audio", "image", "imagine",
-            "veo", "lyria", "computer", "robotics", "realtime", "-live", "voice",
-            "moderation", "codex", "transcribe", "translate", "search-api",
-            "search-preview", "deep-research", "antigravity", "cyber", "daybreak"
-        ]
         let lower = id.lowercased()
-        return keywords.contains { lower.contains($0) }
+        return ignoredKeywords.contains { lower.contains($0) }
     }
 
     static func isDateSnapshot(_ id: String) -> Bool {
-        id.range(of: #"-\d{4}-\d{2}-\d{2}"#, options: .regularExpression) != nil
-            || id.range(of: #"-\d{8}$"#, options: .regularExpression) != nil
-            || id.range(of: #"-20\d{2}$"#, options: .regularExpression) != nil
+        dateSnapshotRegexes.contains { matches($0, in: id) }
     }
 
     static func isNonChatModel(_ id: String) -> Bool {
         let lower = id.lowercased()
         let name = modelName(id)
-        if name.range(of: #"^o\d"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^gpt-4o-"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^gpt-4\.1"#, options: .regularExpression) != nil { return true }
         if name.hasPrefix("ft:") || lower.hasPrefix("ft:") { return true }
-        if name.range(of: #"^nano-banana"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^grok-(?:build|code-fast)"#, options: .regularExpression) != nil { return true }
         if name.contains("multi-agent") { return true }
-        return false
+        return nonChatRegexes.contains { matches($0, in: name) }
     }
 
     static func isOldModel(_ id: String) -> Bool {
         let name = modelName(id)
-        let dashed = name.replacingOccurrences(of: ".", with: "-")
-        if name.range(of: #"^gpt-3\.5"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^gpt-4"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^gpt-5($|-)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^gpt-5\.[1-3]($|-)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^(davinci|babbage|curie|ada)(-|$)"#, options: .regularExpression) != nil { return true }
-        if dashed.range(of: #"^claude-(2|3|instant)"#, options: .regularExpression) != nil { return true }
-        if dashed.range(of: #"^claude-opus-4($|-)"#, options: .regularExpression) != nil
-            && dashed.range(of: #"^claude-opus-4-8($|-)"#, options: .regularExpression) == nil
-        {
+        if oldNameRegexes.contains(where: { matches($0, in: name) }) {
             return true
         }
-        if dashed.range(of: #"^claude-sonnet-4($|-)"#, options: .regularExpression) != nil { return true }
-        if dashed.range(of: #"^claude-haiku-4($|-)"#, options: .regularExpression) != nil
-            && dashed.range(of: #"^claude-haiku-4-5($|-)"#, options: .regularExpression) == nil
-        {
-            return true
+        if name.hasPrefix("claude-") {
+            let dashed = name.replacingOccurrences(of: ".", with: "-")
+            if matches(claudeLegacyRegex, in: dashed) { return true }
+            if matches(claudeOpus4Regex, in: dashed) && !matches(claudeOpus48Regex, in: dashed) {
+                return true
+            }
+            if matches(claudeSonnet4Regex, in: dashed) { return true }
+            if matches(claudeHaiku4Regex, in: dashed) && !matches(claudeHaiku45Regex, in: dashed) {
+                return true
+            }
         }
-        if name.range(of: #"^gemini-(1|2)(\.|-)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^gemini-3-"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^(open-)?mistral-(7b|nemo)(-|$)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^open-mixtral"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^mistral-large-(24|240|241|2502|2508)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^mistral-medium-(2505|2508|3[.-]1)($|-)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^mistral-small-(3|2503|2506)($|-)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^magistral-(small|medium)-\d{4}($|-)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^devstral-"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^(pixtral|voxtral-mini-2507|mistral-saba|codestral-2501)"#, options: .regularExpression) != nil {
-            return true
-        }
-        if name.range(of: #"^ministral-(3b|8b)-24"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^grok-[23]($|-)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^grok-4($|-)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^deepseek-(chat|reasoner)$"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^deepseek-(v3|r1)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^(kimi-latest|kimi-thinking-preview|moonshot-v1)"#, options: .regularExpression) != nil {
-            return true
-        }
-        if name.range(of: #"^kimi-k2($|-|[.p]5($|-))"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^glm-4"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^glm-5($|-|[.p]1($|-))"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^command-r(-plus)?(-|$)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^command(-light)?$"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^c4ai-aya"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^llama-?3[.-]"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^llama-?4-"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^llama-guard"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^qwen-(3|max|plus|flash|turbo)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^qwen(2|3-)"#, options: .regularExpression) != nil { return true }
-        if name.range(of: #"^(qwq|qvq)-"#, options: .regularExpression) != nil { return true }
         return false
     }
 
     static func sortByRecency(_ models: [String]) -> [String] {
-        let patterns = [
-            #"(?:^|/)gpt-5\.6(?:-sol)?$"#,
-            #"(?:^|/)gpt-5\.6-terra$"#,
-            #"(?:^|/)gpt-5\.6-luna$"#,
-            #"(?:^|/)gpt-5\.5$"#,
-            #"(?:^|/)chat-latest$"#,
-            #"(?:^|/)claude-fable-5[-.]1$"#,
-            #"(?:^|/)claude-opus-5$"#,
-            #"(?:^|/)claude-sonnet-(?:5|latest)$"#,
-            #"(?:^|/)claude-fable-5$"#,
-            #"(?:^|/)gpt-5\.4$"#,
-            #"(?:^|/)gpt-5\.4-mini$"#,
-            #"(?:^|/)gpt-5\.4-nano$"#,
-            #"(?:^|/)claude-opus-4[-.]8$"#,
-            #"(?:^|/)claude-haiku-4[-.]5(?:-\d{8})?$"#,
-            #"(?:^|/)gemini-3\.8-flash$"#,
-            #"(?:^|/)gemini-3\.7-flash$"#,
-            #"(?:^|/)gemini-3\.6-flash$"#,
-            #"(?:^|/)gemini-3\.5-flash-lite$"#,
-            #"(?:^|/)gemini-3\.1-pro-preview$"#,
-            #"(?:^|/)gemini-3\.5-flash$"#,
-            #"(?:^|/)gemini-3\.1-flash-lite$"#,
-            #"(?:^|/)grok-4\.6$"#,
-            #"(?:^|/)grok-4\.5$"#,
-            #"(?:^|/)grok-4\.3$"#,
-            #"(?:^|/)mistral-medium-(?:3[-.]5|2604)"#,
-            #"(?:^|/)(?:mistral-small-4|mistral-small-latest|mistral-small-2603)"#,
-            #"(?:^|/)(?:mistral-large-3|mistral-large-2512)"#,
-            #"(?:^|/)ministral-(?:3|14b-2512|8b-2512|3b-2512)"#,
-            #"(?:^|/)kimi-k3$"#,
-            #"(?:^|/)deepseek-v4-(?:pro|flash)$"#,
-            #"(?:^|/)glm-5\.3$"#,
-            #"(?:^|/)muse-spark-1\.3$"#
-        ]
-        func priority(_ model: String) -> Int {
+        let keyed: [(model: String, priority: Int)] = models.map { model in
             let normalized = modelName(model)
-            if let index = patterns.firstIndex(where: { normalized.range(of: $0, options: .regularExpression) != nil }) {
-                return index
-            }
-            return patterns.count
+            let rank = recencyRegexes.firstIndex { matches($0, in: normalized) } ?? recencyRegexes.count
+            return (model, rank)
         }
-        return models.sorted { lhs, rhs in
-            let delta = priority(lhs) - priority(rhs)
-            if delta != 0 { return delta < 0 }
-            return lhs.localizedStandardCompare(rhs) == .orderedAscending
-        }
+        return keyed.sorted { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            return lhs.model.localizedStandardCompare(rhs.model) == .orderedAscending
+        }.map(\.model)
     }
 }
 
@@ -341,20 +369,15 @@ struct ModelListClient: Sendable {
         guard let credential = ChatGPTAuth.parse(secret), !credential.access.isEmpty else {
             return ModelListResult(models: [], triedURL: nil)
         }
-        guard case .success(let base) = EndpointResolver.modelsURL(
+        guard case .success(let url) = EndpointResolver.modelsURL(
             configured: endpoint.completionsURL.isEmpty ? ChatGPTAuth.apiBase : endpoint.completionsURL,
             allowedCleartextHosts: allowedCleartextHosts
         ) else {
             return ModelListResult(models: [], triedURL: nil)
         }
-        var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
-        components?.queryItems = [URLQueryItem(name: "client_version", value: ChatGPTAuth.clientVersion)]
-        guard let url = components?.url else {
-            return ModelListResult(models: [], triedURL: nil)
-        }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        ChatGPTAuth.applyCodexHeaders(&request, accessToken: credential.access, accountId: credential.accountId)
+        ChatGPTAuth.applyHeaders(&request, accessToken: credential.access)
         return await fetch(request, parse: ModelList.parseChatGPT)
     }
 
